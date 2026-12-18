@@ -6,8 +6,6 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::marker::PhantomData;
-#[cfg(feature = "std")]
-use std::collections::{HashMap, HashSet};
 
 use crate::collect::Collect;
 use crate::context::Collection;
@@ -48,14 +46,6 @@ static_collect!(str);
 static_collect!(alloc::ffi::CString);
 static_collect!(core::ffi::CStr);
 static_collect!(core::any::TypeId);
-#[cfg(feature = "std")]
-static_collect!(std::path::Path);
-#[cfg(feature = "std")]
-static_collect!(std::path::PathBuf);
-#[cfg(feature = "std")]
-static_collect!(std::ffi::OsStr);
-#[cfg(feature = "std")]
-static_collect!(std::ffi::OsString);
 
 /// SAFETY: We know that a `&'static` reference cannot possibly point to `'gc` data, so it is safe
 /// to keep in a rooted objet and we do not have to trace through it.
@@ -178,46 +168,6 @@ unsafe impl<T: Collect> Collect for LinkedList<T> {
     fn trace(&self, cc: &Collection) {
         for t in self {
             t.trace(cc)
-        }
-    }
-}
-
-#[cfg(feature = "std")]
-unsafe impl<K, V, S> Collect for HashMap<K, V, S>
-where
-    K: Collect,
-    V: Collect,
-    S: 'static,
-{
-    #[inline]
-    fn needs_trace() -> bool {
-        K::needs_trace() || V::needs_trace()
-    }
-
-    #[inline]
-    fn trace(&self, cc: &Collection) {
-        for (k, v) in self {
-            k.trace(cc);
-            v.trace(cc);
-        }
-    }
-}
-
-#[cfg(feature = "std")]
-unsafe impl<T, S> Collect for HashSet<T, S>
-where
-    T: Collect,
-    S: 'static,
-{
-    #[inline]
-    fn needs_trace() -> bool {
-        T::needs_trace()
-    }
-
-    #[inline]
-    fn trace(&self, cc: &Collection) {
-        for v in self {
-            v.trace(cc);
         }
     }
 }

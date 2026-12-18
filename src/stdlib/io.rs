@@ -12,20 +12,6 @@ use crate::{
     Stack, Value,
 };
 
-#[cfg(feature = "std")]
-pub fn load_io<'gc>(ctx: Context<'gc>) {
-    load_print(ctx, |bytes| {
-        use std::io::Write;
-
-        // There is nothing useful that we can do if this fails.
-        let mut stdout = std::io::stdout();
-        let _ = stdout.write_all(bytes);
-        if bytes.ends_with(b"\n") {
-            let _ = stdout.flush();
-        }
-    });
-}
-
 /// Load the `print` function, using the given function for output.
 ///
 /// The output of a single call to `print` is provided in multiple pieces, the last one is always

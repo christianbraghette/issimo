@@ -1,7 +1,7 @@
 #![no_std]
 
 extern crate alloc;
-#[cfg(any(feature = "std", test))]
+#[cfg(test)]
 extern crate std;
 
 pub mod any;
@@ -15,8 +15,6 @@ pub mod error;
 pub mod finalizers;
 pub mod fuel;
 pub mod function;
-#[cfg(feature = "std")]
-pub mod io;
 pub mod lua;
 pub mod meta_ops;
 pub mod num;

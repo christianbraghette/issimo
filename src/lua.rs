@@ -208,14 +208,6 @@ impl Lua {
         lua
     }
 
-    /// Create a new `Lua` instance with all of the stdlib loaded.
-    #[cfg(feature = "std")]
-    pub fn full() -> Self {
-        let mut lua = Lua::core();
-        lua.load_io();
-        lua
-    }
-
     /// Load the core parts of the stdlib that do not allow performing any I/O.
     ///
     /// Calls:
@@ -231,14 +223,6 @@ impl Lua {
             load_math(ctx);
             load_string(ctx);
             load_table(ctx);
-        })
-    }
-
-    /// Load the parts of the stdlib that allow I/O.
-    #[cfg(feature = "std")]
-    pub fn load_io(&mut self) {
-        self.enter(|ctx| {
-            crate::stdlib::load_io(ctx);
         })
     }
 
@@ -440,11 +424,7 @@ impl Lua {
     pub fn finish(&mut self, executor: &StashedExecutor) -> Result<(), BadThreadMode> {
         // Garbage can't be collected while running, so on systems with little memory we should not
         // do this for too long.
-        const FUEL_PER_GC: i32 = if cfg!(target_pointer_width = "64") {
-            4096
-        } else {
-            1024
-        };
+        const FUEL_PER_GC: i32 = 1024;
 
         loop {
             let mut fuel = Fuel::with(FUEL_PER_GC);

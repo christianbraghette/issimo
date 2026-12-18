@@ -1,8 +1,5 @@
 #![no_std]
 
-#[cfg(feature = "std")]
-extern crate std;
-
 extern crate alloc;
 
 pub mod arena;
@@ -23,11 +20,7 @@ mod types;
 mod unsize;
 mod vec;
 
-#[cfg(feature = "allocator-api2")]
 pub mod allocator_api;
-
-#[cfg(feature = "hashbrown")]
-mod hashbrown;
 
 #[doc(hidden)]
 pub use gc_arena_derive::*;

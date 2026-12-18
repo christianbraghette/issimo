@@ -305,25 +305,10 @@ pub fn load_trig<'gc>(ctx: Context<'gc>, math: Table<'gc>) {
     );
 }
 
-/// Returns a random generator with an unpredictable seed, if there is any source for one.
-///
-/// On embedded systems there is no portable way to do this. The initial sequence will always be the
-/// same, unless `math.randomseed` is called with a seed coming (for example) from a hardware RNG.
-fn initial_rng() -> Rng {
-    #[cfg(feature = "std")]
-    {
-        use std::hash::{BuildHasher, Hasher, RandomState};
-        let seed = RandomState::new().build_hasher().finish();
-        Rng::from_seed(seed as u32, (seed >> 32) as u32)
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        Rng::from_seed(0x9d2c_5680, 0xefc6_0000)
-    }
-}
-
+/// The initial sequence of `math.random` is always the same, unless `math.randomseed` is called with a
+/// seed coming (for example) from a hardware RNG.
 pub fn load_random<'gc>(ctx: Context<'gc>, math: Table<'gc>) {
-    let seeded_rng = Rc::new(RefCell::new(initial_rng()));
+    let seeded_rng = Rc::new(RefCell::new(Rng::from_seed(0x9d2c_5680, 0xefc6_0000)));
 
     let rng = Rc::clone(&seeded_rng);
     math.set_field(
@@ -365,7 +350,6 @@ pub fn load_random<'gc>(ctx: Context<'gc>, math: Table<'gc>) {
                 let mut rng = rng.borrow_mut();
                 *rng = match (seed, b) {
                     (Some(a), b) => Rng::from_seed(a, b.unwrap_or(0) as u32),
-                    (None, None) if cfg!(feature = "std") => initial_rng(),
                     (None, None) => {
                         let (a, b) = (rng.next_u32(), rng.next_u32());
                         Rng::from_seed(a, b)

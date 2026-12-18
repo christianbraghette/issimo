@@ -208,10 +208,9 @@ pub struct Closure<'gc>(Gc<'gc, ClosureInner<'gc>>);
 
 impl<'gc> fmt::Debug for Closure<'gc> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Closure")
-            .field("proto", &*self.prototype())
-            .field("upvalues", &self.upvalues())
-            .finish()
+        // Don't print the prototype, as firmware which prints any value would then need the code to print
+        // all of the bytecode.
+        f.debug_tuple("Closure").field(&Gc::id(self.0)).finish()
     }
 }
 

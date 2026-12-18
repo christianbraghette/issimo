@@ -54,7 +54,7 @@ prevented from being stored in the wrong arena.
 See [this blog post](https://kyju.org/blog/rust-safe-garbage-collection/) for a
 more in-depth tour of the crate's design. It is quite dense, but it explains
 everything necessary to fully understand the machinery used in the included
-[linked list example](examples/linked_list.rs).
+[linked list example](https://github.com/kyren/gc-arena/blob/master/examples/linked_list.rs).
 
 ## Use cases
 

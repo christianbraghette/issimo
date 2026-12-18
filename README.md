@@ -28,8 +28,7 @@ You read more about the design of `piccolo` (and try it out a live REPL!) in
 
 This version is made for microcontrollers (mainly the ESP32) and other systems with little memory:
 
-  * It is `no_std`, and only requires `alloc`. Disable the default `std` feature:
-    `piccolo = { default-features = false, .. }`.
+  * It is `no_std`, and only requires `alloc`. There is nothing that depends on an operating system.
   * Integers are `i32` and floats are `f32`, like PUC-Rio Lua built with `LUA_32BITS`. On 32-bit
     systems a `Value` is 8 bytes. Rust integers that don't fit are converted to a float, and floats
     only represent integers exactly up to 2^24.
@@ -257,7 +256,6 @@ very much WIP, so ensuring this is done correctly is an ongoing effort.
 * Some of the stdlib (almost all of the core, fundamental parts of the stdlib
   are implemented, e.g. things like the `coroutine` library, `pcall`, `error`,
   most everything that exposes some fundamental runtime feature is implemented).
-* A simple REPL (try it with `cargo run --example interpreter`)
 
 ## What currently doesn't work
 
@@ -292,7 +290,7 @@ consider *almost definite* non-goals.
     compilation settings, system locale, etc. (In certain versions of PUC-Rio Lua,
     even the behavior of the *lexer* changes depending on the system locale!)
     `piccolo` is more or less aiming to emulate PUC-Rio Lua behavior with the
-    "C" locale set with the default settings in `luaconf.h` on 64-bit Linux.
+    "C" locale set, built with `LUA_32BITS`.
   * The specific format of error messages.
   * The specific iteration order of tables, and the specific behavior of the
     length operator (the length operator currently functions correctly and will

@@ -586,7 +586,7 @@ impl<'gc> Executor<'gc> {
                                         pending_error: Some(err),
                                     });
                                 }
-                                frame => panic!("tried to wind through improper frame {frame:?}"),
+                                _ => panic!("tried to wind through improper frame"),
                             }
                         }
                         _ => panic!("tried to step invalid frame type"),

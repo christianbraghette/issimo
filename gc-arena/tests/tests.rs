@@ -1,8 +1,6 @@
 use core::{cell::Cell, mem};
-#[cfg(feature = "std")]
 use rand::distributions::Distribution;
-#[cfg(feature = "std")]
-use std::{collections::HashMap, rc::Rc};
+use std::{collections::BTreeMap, rc::Rc};
 
 use gc_arena::{
     arena::CollectionPhase, metrics::Pacing, static_collect, unsize, Arena, Collect,
@@ -69,7 +67,6 @@ fn weak_allocation() {
     }
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn dyn_sized_allocation() {
     #[derive(Clone)]
@@ -107,7 +104,6 @@ fn dyn_sized_allocation() {
     assert_eq!(Rc::strong_count(&counter.0), 1);
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn repeated_allocation_deallocation() {
     #[derive(Clone)]
@@ -116,12 +112,12 @@ fn repeated_allocation_deallocation() {
 
     #[derive(Collect)]
     #[collect(no_drop)]
-    struct TestRoot<'gc>(Gc<'gc, RefLock<HashMap<i32, Gc<'gc, (i32, RefCounter)>>>>);
+    struct TestRoot<'gc>(Gc<'gc, RefLock<BTreeMap<i32, Gc<'gc, (i32, RefCounter)>>>>);
 
     let r = RefCounter(Rc::new(()));
 
     let mut arena = Arena::<Rootable![TestRoot<'_>]>::new(|mc| {
-        TestRoot(Gc::new(mc, RefLock::new(HashMap::new())))
+        TestRoot(Gc::new(mc, RefLock::new(BTreeMap::new())))
     });
 
     let key_range = rand::distributions::Uniform::from(0..10000);
@@ -388,7 +384,6 @@ fn test_map() {
     });
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn test_dynamic_roots() {
     let rc_a = Rc::new(12);
@@ -590,7 +585,6 @@ fn ptr_magic() {
     });
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn okay_panic() {
     use std::panic::{catch_unwind, AssertUnwindSafe};

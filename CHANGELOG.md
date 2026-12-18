@@ -1,5 +1,7 @@
 ## Unreleased
-- Support `no_std`, with a default `std` feature
+- **Breaking** - The crate is always `no_std`. Remove the `std` feature, the `io` module, `Lua::full`,
+  `Lua::load_io`, the examples, and the `piccolo-util` crate
+- The `Debug` output of a `Closure` does not contain its prototype anymore
 - **Breaking** - Use 32-bit integers and floats
 - **Breaking** - Use a compacting garbage collector, `RawTable` methods which can allocate now
   require a `&Mutation`

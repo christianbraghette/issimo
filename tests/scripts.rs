@@ -1,12 +1,13 @@
 use std::{
-    fs::{read_dir, File},
-    io::{stdout, Read, Write},
+    fs::{read, read_dir},
+    io::{stdout, Write},
 };
 
-use piccolo::{io, Closure, Executor, ExternError, Lua};
+use piccolo::{Closure, Executor, ExternError, Lua};
 
 fn run_lua_code(name: &str, code: &[u8]) -> Result<(), ExternError> {
-    let mut lua = Lua::full();
+    let mut lua = Lua::core();
+    lua.load_print(|_| {});
 
     let exec = lua.try_enter(|ctx| {
         let closure = Closure::load(ctx, Some(name), code)?;
@@ -26,9 +27,7 @@ fn run_tests(dir: &str) -> bool {
         let path = dir.expect("could not read dir entry").path();
         if let Some(ext) = path.extension() {
             if ext == "lua" {
-                let mut file = io::buffered_read(File::open(&path).unwrap()).unwrap();
-                let mut source = Vec::new();
-                file.read_to_end(&mut source).unwrap();
+                let source = read(&path).unwrap();
 
                 let _ = writeln!(stdout(), "running {:?}", path);
                 if let Err(err) = run_lua_code(path.to_string_lossy().as_ref(), &source) {
