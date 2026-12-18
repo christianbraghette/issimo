@@ -57,6 +57,8 @@ fn print_function<S: AsRef<[u8]>>(function: &CompiledPrototype<S>, depth: usize)
     }
 }
 
+const MAX_NESTING: usize = 64;
+
 fn main() -> Result<(), Box<dyn StdError>> {
     let matches = Command::new(crate_name!())
         .version(crate_version!())
@@ -82,10 +84,10 @@ fn main() -> Result<(), Box<dyn StdError>> {
     let mut interner = BasicInterner::default();
 
     if matches.contains_id("parse") {
-        let chunk = compiler::parse_chunk(&source, &mut interner)?;
+        let chunk = compiler::parse_chunk(&source, &mut interner, MAX_NESTING)?;
         println!("{:#?}", chunk);
     } else {
-        let chunk = compiler::parse_chunk(&source, &mut interner)?;
+        let chunk = compiler::parse_chunk(&source, &mut interner, MAX_NESTING)?;
         let prototype = compiler::compile_chunk(&chunk, &mut interner)?;
         print_function(&prototype, 0);
     }

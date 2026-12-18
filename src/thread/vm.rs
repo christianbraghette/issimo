@@ -1,14 +1,13 @@
-use allocator_api2::vec;
-use gc_arena::allocator_api::MetricsAlloc;
-
 use crate::{
     meta_ops::{self, ConcatMetaResult, MetaResult},
+    num::{integer_le_number, number_le_integer},
     opcode::{Operation, RCIndex},
     table::RawTable,
     thread::thread::MetaReturn,
     types::{RegisterIndex, UpValueDescriptor, VarCount},
     Closure, Constant, Context, Function, String, Table, Value,
 };
+use alloc::borrow::ToOwned;
 
 use super::{thread::LuaFrame, VMError};
 
@@ -78,9 +77,10 @@ pub(super) fn run_vm<'gc>(
                 array_size,
                 map_size,
             } => {
+                ctx.ensure_headroom()?;
                 let table = Table::from_parts(
                     &ctx,
-                    RawTable::with_capacity(&ctx, array_size as usize, map_size as usize),
+                    RawTable::with_capacity(&ctx, array_size as usize, map_size as usize)?,
                     None,
                 );
                 registers.stack_frame[dest.0 as usize] = Value::Table(table);
@@ -215,22 +215,19 @@ pub(super) fn run_vm<'gc>(
 
             Operation::Closure { proto, dest } => {
                 let proto = current_prototype.prototypes[proto.0 as usize];
-                let mut upvalues = vec::Vec::new_in(MetricsAlloc::new(&ctx));
-                for &desc in proto.upvalues.iter() {
-                    match desc {
-                        UpValueDescriptor::Environment => {
-                            return Err(VMError::BadEnvUpValue.into());
-                        }
-                        UpValueDescriptor::ParentLocal(reg) => {
-                            upvalues.push(registers.open_upvalue(&ctx, reg));
-                        }
-                        UpValueDescriptor::Outer(uvindex) => {
-                            upvalues.push(current_upvalues[uvindex.0 as usize]);
-                        }
-                    }
+                if proto.upvalues.contains(&UpValueDescriptor::Environment) {
+                    return Err(VMError::BadEnvUpValue.into());
                 }
-
-                let closure = Closure::from_parts(&ctx, proto, upvalues);
+                ctx.ensure_headroom()?;
+                let closure = Closure::from_parts(
+                    &ctx,
+                    proto,
+                    proto.upvalues.iter().map(|&desc| match desc {
+                        UpValueDescriptor::Environment => unreachable!(),
+                        UpValueDescriptor::ParentLocal(reg) => registers.open_upvalue(&ctx, reg),
+                        UpValueDescriptor::Outer(uvindex) => current_upvalues[uvindex.0 as usize],
+                    }),
+                );
                 registers.stack_frame[dest.0 as usize] =
                     Value::Function(Function::Closure(closure));
             }
@@ -277,9 +274,9 @@ pub(super) fn run_vm<'gc>(
 
                             let past_end = overflow
                                 || if step < 0 {
-                                    !(index as f64 >= limit)
+                                    !number_le_integer(limit, index)
                                 } else {
-                                    !(index as f64 <= limit)
+                                    !integer_le_number(index, limit)
                                 };
                             if !past_end {
                                 *registers.pc = add_offset(*registers.pc, jump);

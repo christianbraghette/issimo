@@ -1,4 +1,5 @@
-use gc_arena::{lock::RefLock, Collect, Finalization, Gc, GcWeak, Mutation};
+use alloc::vec::Vec;
+use gc_arena::{lock::RefLock, metrics::MemoryError, Collect, Finalization, Gc, GcWeak, Mutation};
 
 use crate::{thread::ThreadInner, Thread};
 
@@ -11,6 +12,14 @@ impl<'gc> Finalizers<'gc> {
 
     pub(crate) fn new(mc: &Mutation<'gc>) -> Self {
         Finalizers(Gc::new(mc, RefLock::default()))
+    }
+
+    /// Make sure that another thread can be registered without having to allocate memory.
+    pub(crate) fn reserve_thread(&self, mc: &Mutation<'gc>) -> Result<(), MemoryError> {
+        let threads = &mut self.0.borrow_mut(mc).threads;
+        threads
+            .try_reserve(1)
+            .map_err(|_| mc.metrics().out_of_memory())
     }
 
     pub(crate) fn register_thread(&self, mc: &Mutation<'gc>, ptr: Gc<'gc, ThreadInner<'gc>>) {
@@ -26,6 +35,19 @@ impl<'gc> Finalizers<'gc> {
         for &ptr in &state.threads {
             let thread = Thread::from_inner(ptr.upgrade(fc).expect(Self::THREAD_ERR));
             thread.resurrect_live_upvalues(fc).unwrap();
+        }
+    }
+
+    /// Release the unused memory in the stacks of all threads.
+    pub(crate) fn shrink_threads(&self, fc: &Finalization<'gc>) {
+        for &ptr in &self.0.borrow().threads {
+            if let Some(mut thread) = ptr
+                .upgrade(fc)
+                .as_ref()
+                .and_then(|t| t.try_borrow_mut(fc).ok())
+            {
+                thread.shrink();
+            }
         }
     }
 

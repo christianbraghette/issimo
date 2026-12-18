@@ -1,4 +1,6 @@
-use std::{fmt, ops, rc::Rc};
+use crate::{Integer, Number};
+use alloc::{borrow::ToOwned, boxed::Box, format, string::String, vec, vec::Vec};
+use core::{fmt, ops};
 
 use thiserror::Error;
 
@@ -231,8 +233,8 @@ pub enum HeadExpression<S> {
 
 #[derive(Debug, Clone)]
 pub enum SimpleExpression<S> {
-    Float(f64),
-    Integer(i64),
+    Float(Number),
+    Integer(Integer),
     String(S),
     Nil,
     True,
@@ -331,8 +333,8 @@ pub enum ParseErrorKind {
     AssignToExpression,
     #[error("expression is not a statement")]
     ExpressionNotStatement,
-    #[error("recursion limit reached")]
-    RecursionLimit,
+    #[error("too many nested blocks, functions or expressions")]
+    NestingLimit,
     #[error("lexer error")]
     LexError(#[from] LexError),
     #[error("invalid attribute {0:?}")]
@@ -346,14 +348,24 @@ pub struct ParseError {
     pub line_number: LineNumber,
 }
 
-pub fn parse_chunk<S>(source: &[u8], interner: S) -> Result<Chunk<S::String>, ParseError>
+/// Parse a chunk of source code.
+///
+/// Both parsing the source and compiling the returned [`Chunk`] are recursive, `max_nesting` limits
+/// how much of the native stack is used by them. See [`Lua::set_max_nesting`](crate::Lua::set_max_nesting).
+pub fn parse_chunk<S>(
+    source: &[u8],
+    interner: S,
+    max_nesting: usize,
+) -> Result<Chunk<S::String>, ParseError>
 where
     S: StringInterner,
 {
     Parser {
         lexer: Lexer::new(source, interner),
         read_buffer: Vec::new(),
-        recursion_guard: Rc::new(()),
+        max_nesting,
+        nesting: 0,
+        height: 0,
     }
     .parse_chunk()
 }
@@ -361,7 +373,16 @@ where
 struct Parser<'a, S: StringInterner> {
     lexer: Lexer<'a, S>,
     read_buffer: Vec<LineAnnotated<Token<S::String>>>,
-    recursion_guard: Rc<()>,
+    max_nesting: usize,
+    // The number of blocks, statements, expressions, table constructors, and lists of arguments that are
+    // currently being parsed. Each one of them uses about the same amount of stack space.
+    nesting: usize,
+    // The number of nested operations in the expression which has been parsed last. The compiler turns
+    // a list of operators or suffixes into a tree, which may be a lot deeper than `nesting`.
+    //
+    // `nesting + height` never exceeds `max_nesting`. Function bodies are compiled before the
+    // expression that contains them, so they don't add to its height.
+    height: usize,
 }
 
 impl<S: StringInterner> Parser<'_, S> {
@@ -378,6 +399,8 @@ impl<S: StringInterner> Parser<'_, S> {
     }
 
     fn parse_block(&mut self) -> Result<Block<S::String>, ParseError> {
+        self.enter_nested()?;
+
         let mut statements = Vec::new();
         let mut return_statement = None;
 
@@ -413,6 +436,7 @@ impl<S: StringInterner> Parser<'_, S> {
             self.lexer.line_number()
         };
 
+        self.nesting -= 1;
         Ok(Block {
             statements,
             return_statement,
@@ -420,8 +444,9 @@ impl<S: StringInterner> Parser<'_, S> {
         })
     }
 
+    #[inline(never)]
     fn parse_statement(&mut self) -> Result<Statement<S::String>, ParseError> {
-        let _recursion_guard = self.recursion_guard()?;
+        self.enter_nested()?;
 
         let statement = match &self.get_next()?.inner {
             Token::If => Statement::If(self.parse_if_statement()?),
@@ -452,9 +477,11 @@ impl<S: StringInterner> Parser<'_, S> {
             _ => self.parse_expression_statement()?,
         };
 
+        self.nesting -= 1;
         Ok(statement)
     }
 
+    #[inline(never)]
     fn parse_return_statement(&mut self) -> Result<ReturnStatement<S::String>, ParseError> {
         self.expect_next(Token::Return)?;
         let returns = match self.look_ahead(0)?.map(AsRef::as_ref) {
@@ -472,6 +499,7 @@ impl<S: StringInterner> Parser<'_, S> {
         Ok(ReturnStatement { returns })
     }
 
+    #[inline(never)]
     fn parse_if_statement(&mut self) -> Result<IfStatement<S::String>, ParseError> {
         self.expect_next(Token::If)?;
         let if_cond = self.parse_expression()?;
@@ -503,6 +531,7 @@ impl<S: StringInterner> Parser<'_, S> {
         })
     }
 
+    #[inline(never)]
     fn parse_while_statement(&mut self) -> Result<WhileStatement<S::String>, ParseError> {
         self.expect_next(Token::While)?;
         let condition = self.parse_expression()?;
@@ -513,6 +542,7 @@ impl<S: StringInterner> Parser<'_, S> {
         Ok(WhileStatement { condition, block })
     }
 
+    #[inline(never)]
     fn parse_for_statement(&mut self) -> Result<ForStatement<S::String>, ParseError> {
         self.expect_next(Token::For)?;
         let name = self.expect_name()?.inner;
@@ -575,6 +605,7 @@ impl<S: StringInterner> Parser<'_, S> {
         }
     }
 
+    #[inline(never)]
     fn parse_repeat_statement(&mut self) -> Result<RepeatStatement<S::String>, ParseError> {
         self.expect_next(Token::Repeat)?;
         let body = self.parse_block()?;
@@ -583,6 +614,7 @@ impl<S: StringInterner> Parser<'_, S> {
         Ok(RepeatStatement { body, until })
     }
 
+    #[inline(never)]
     fn parse_function_statement(&mut self) -> Result<FunctionStatement<S::String>, ParseError> {
         self.expect_next(Token::Function)?;
 
@@ -614,6 +646,7 @@ impl<S: StringInterner> Parser<'_, S> {
         })
     }
 
+    #[inline(never)]
     fn parse_local_function_statement(
         &mut self,
     ) -> Result<LocalFunctionStatement<S::String>, ParseError> {
@@ -625,6 +658,7 @@ impl<S: StringInterner> Parser<'_, S> {
         Ok(LocalFunctionStatement { name, definition })
     }
 
+    #[inline(never)]
     fn parse_local_statement(&mut self) -> Result<LocalStatement<S::String>, ParseError> {
         self.expect_next(Token::Local)?;
 
@@ -684,6 +718,7 @@ impl<S: StringInterner> Parser<'_, S> {
         Ok(GotoStatement { name })
     }
 
+    #[inline(never)]
     fn parse_expression_statement(&mut self) -> Result<Statement<S::String>, ParseError> {
         let mut suffixed_expression = self.parse_suffixed_expression()?;
         let line_number = self
@@ -761,10 +796,13 @@ impl<S: StringInterner> Parser<'_, S> {
     fn parse_expression_list(&mut self) -> Result<Vec<Expression<S::String>>, ParseError> {
         let mut expressions = Vec::new();
         expressions.push(self.parse_expression()?);
+        let mut height = self.height;
         while self.check_ahead(0, Token::Comma)? {
             self.take_next()?;
             expressions.push(self.parse_expression()?);
+            height = height.max(self.height);
         }
+        self.height = height;
         Ok(expressions)
     }
 
@@ -772,11 +810,13 @@ impl<S: StringInterner> Parser<'_, S> {
         &mut self,
         priority_limit: u8,
     ) -> Result<Expression<S::String>, ParseError> {
-        let _recursion_guard = self.recursion_guard()?;
+        self.enter_nested()?;
 
         let head = if let Some(unary_op) = get_unary_operator(self.get_next()?) {
             self.take_next()?;
-            HeadExpression::UnaryOperator(unary_op, self.parse_sub_expression(UNARY_PRIORITY)?)
+            let expression = self.parse_sub_expression(UNARY_PRIORITY)?;
+            self.set_height(self.height + 1)?;
+            HeadExpression::UnaryOperator(unary_op, expression)
         } else {
             HeadExpression::Simple(self.parse_simple_expression()?)
         };
@@ -789,17 +829,22 @@ impl<S: StringInterner> Parser<'_, S> {
             }
 
             self.take_next()?;
+            let left_height = self.height;
             let right_expression = self.parse_sub_expression(right_priority)?;
+            self.set_height(left_height.max(self.height) + 1)?;
             tail.push((binary_op, right_expression));
         }
 
+        self.nesting -= 1;
         Ok(Expression {
             head: Box::new(head),
             tail,
         })
     }
 
+    #[inline(never)]
     fn parse_simple_expression(&mut self) -> Result<SimpleExpression<S::String>, ParseError> {
+        self.height = 0;
         Ok(match **self.get_next()? {
             Token::Float(f) => {
                 self.take_next()?;
@@ -841,9 +886,13 @@ impl<S: StringInterner> Parser<'_, S> {
             Token::LeftParen => {
                 let expr = self.parse_expression()?;
                 self.expect_next(Token::RightParen)?;
+                self.set_height(self.height + 1)?;
                 Ok(PrimaryExpression::GroupedExpression(expr))
             }
-            Token::Name(n) => Ok(PrimaryExpression::Name(n)),
+            Token::Name(n) => {
+                self.height = 0;
+                Ok(PrimaryExpression::Name(n))
+            }
             token => Err(ParseError {
                 kind: ParseErrorKind::Unexpected {
                     unexpected: format!("{:?}", token),
@@ -877,6 +926,7 @@ impl<S: StringInterner> Parser<'_, S> {
         }
     }
 
+    #[inline(never)]
     fn parse_call_suffix(&mut self) -> Result<CallSuffix<S::String>, ParseError> {
         let method_name = match **self.get_next()? {
             Token::Colon => {
@@ -885,6 +935,8 @@ impl<S: StringInterner> Parser<'_, S> {
             }
             _ => None,
         };
+
+        self.enter_nested()?;
 
         let next = self.get_next()?;
         let args = match &next.inner {
@@ -921,6 +973,7 @@ impl<S: StringInterner> Parser<'_, S> {
             }
         };
 
+        self.nesting -= 1;
         Ok(if let Some(method_name) = method_name {
             CallSuffix::Method(method_name, args)
         } else {
@@ -929,6 +982,7 @@ impl<S: StringInterner> Parser<'_, S> {
     }
 
     fn parse_suffix_part(&mut self) -> Result<SuffixPart<S::String>, ParseError> {
+        self.height = 0;
         let next = self.get_next()?;
         match &next.inner {
             Token::Dot | Token::LeftBracket => Ok(SuffixPart::Field(self.parse_field_suffix()?)),
@@ -956,7 +1010,9 @@ impl<S: StringInterner> Parser<'_, S> {
                 | Some(&Token::LeftParen)
                 | Some(&Token::LeftBrace)
                 | Some(&Token::String(_)) => {
+                    let left_height = self.height;
                     suffixes.push(self.parse_suffix_part()?);
+                    self.set_height(left_height.max(self.height) + 1)?;
                 }
                 _ => break,
             }
@@ -965,6 +1021,7 @@ impl<S: StringInterner> Parser<'_, S> {
         Ok(SuffixedExpression { primary, suffixes })
     }
 
+    #[inline(never)]
     fn parse_function_definition(&mut self) -> Result<FunctionDefinition<S::String>, ParseError> {
         self.expect_next(Token::LeftParen)?;
 
@@ -1001,6 +1058,7 @@ impl<S: StringInterner> Parser<'_, S> {
         let body = self.parse_block()?;
         self.expect_next(Token::End)?;
 
+        self.height = 0;
         Ok(FunctionDefinition {
             parameters,
             has_varargs,
@@ -1008,14 +1066,19 @@ impl<S: StringInterner> Parser<'_, S> {
         })
     }
 
+    #[inline(never)]
     fn parse_table_constructor(&mut self) -> Result<TableConstructor<S::String>, ParseError> {
+        self.enter_nested()?;
+
         self.expect_next(Token::LeftBrace)?;
         let mut fields = Vec::new();
+        let mut height = 0;
         loop {
             if self.check_ahead(0, Token::RightBrace)? {
                 break;
             }
             fields.push(self.parse_constructor_field()?);
+            height = height.max(self.height);
             match **self.get_next()? {
                 Token::Comma | Token::SemiColon => {
                     self.take_next()?;
@@ -1024,6 +1087,8 @@ impl<S: StringInterner> Parser<'_, S> {
             }
         }
         self.expect_next(Token::RightBrace)?;
+        self.nesting -= 1;
+        self.set_height(height + 1)?;
         Ok(TableConstructor { fields })
     }
 
@@ -1042,23 +1107,32 @@ impl<S: StringInterner> Parser<'_, S> {
             Token::LeftBracket => {
                 self.take_next()?;
                 let key = self.parse_expression()?;
+                let key_height = self.height;
                 self.expect_next(Token::RightBracket)?;
                 self.expect_next(Token::Assign)?;
                 let value = self.parse_expression()?;
+                self.height = key_height.max(self.height);
                 return Ok(ConstructorField::Record(RecordKey::Indexed(key), value));
             }
             _ => ConstructorField::Array(self.parse_expression()?),
         })
     }
 
-    // Error if we have more than MAX_RECURSION guards live, otherwise return a new recursion guard
-    // (a recursion guard is just an Rc used solely for its live count).
-    fn recursion_guard(&self) -> Result<Rc<()>, ParseError> {
-        if Rc::strong_count(&self.recursion_guard) < MAX_RECURSION {
-            Ok(self.recursion_guard.clone())
+    // Called before parsing anything that can be nested. There is no need to undo this in case of
+    // an error, as all of them stop the parser.
+    fn enter_nested(&mut self) -> Result<(), ParseError> {
+        self.nesting += 1;
+        self.set_height(0)
+    }
+
+    // Set the height of the current expression, and check that it is not too deeply nested.
+    fn set_height(&mut self, height: usize) -> Result<(), ParseError> {
+        self.height = height;
+        if self.nesting + height <= self.max_nesting {
+            Ok(())
         } else {
             Err(ParseError {
-                kind: ParseErrorKind::RecursionLimit,
+                kind: ParseErrorKind::NestingLimit,
                 line_number: self.lexer.line_number(),
             })
         }
@@ -1206,8 +1280,6 @@ impl<S: StringInterner> Parser<'_, S> {
         Ok(())
     }
 }
-
-const MAX_RECURSION: usize = 200;
 
 // Priority lower than any unary or binary operator.
 const MIN_PRIORITY: u8 = 0;

@@ -1,4 +1,4 @@
-use std::fmt;
+use core::fmt;
 
 use gc_arena::{DynamicRoot, DynamicRootSet, Mutation, Rootable};
 
@@ -9,8 +9,8 @@ use crate::{
     table::TableInner,
     thread::{ExecutorInner, ThreadInner},
     userdata::UserDataInner,
-    Callback, Closure, Error, Executor, Function, RuntimeError, String, Table, Thread, UserData,
-    Value,
+    Callback, Closure, Error, Executor, Function, Integer, Number, RuntimeError, String, Table,
+    Thread, UserData, Value,
 };
 
 /// A trait for types that can be stashed into a [`DynamicRootSet`].
@@ -38,9 +38,7 @@ pub struct StashedString(DynamicRoot<Rootable![StringInner]>);
 
 impl fmt::Debug for StashedString {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("StashedString")
-            .field(&self.0.as_ptr())
-            .finish()
+        f.debug_tuple("StashedString").field(&self.0.id()).finish()
     }
 }
 
@@ -65,9 +63,7 @@ pub struct StashedTable(DynamicRoot<Rootable![TableInner<'_>]>);
 
 impl fmt::Debug for StashedTable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("StashedTable")
-            .field(&self.0.as_ptr())
-            .finish()
+        f.debug_tuple("StashedTable").field(&self.0.id()).finish()
     }
 }
 
@@ -92,9 +88,7 @@ pub struct StashedClosure(DynamicRoot<Rootable![ClosureInner<'_>]>);
 
 impl fmt::Debug for StashedClosure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("StashedClosure")
-            .field(&self.0.as_ptr())
-            .finish()
+        f.debug_tuple("StashedClosure").field(&self.0.id()).finish()
     }
 }
 
@@ -120,7 +114,7 @@ pub struct StashedCallback(DynamicRoot<Rootable![CallbackInner<'_>]>);
 impl fmt::Debug for StashedCallback {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("StashedCallback")
-            .field(&self.0.as_ptr())
+            .field(&self.0.id())
             .finish()
     }
 }
@@ -146,9 +140,7 @@ pub struct StashedThread(DynamicRoot<Rootable![ThreadInner<'_>]>);
 
 impl fmt::Debug for StashedThread {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("StashedThread")
-            .field(&self.0.as_ptr())
-            .finish()
+        f.debug_tuple("StashedThread").field(&self.0.id()).finish()
     }
 }
 
@@ -174,7 +166,7 @@ pub struct StashedUserData(DynamicRoot<Rootable![UserDataInner<'_>]>);
 impl fmt::Debug for StashedUserData {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("StashedUserData")
-            .field(&self.0.as_ptr())
+            .field(&self.0.id())
             .finish()
     }
 }
@@ -201,7 +193,7 @@ pub struct StashedExecutor(DynamicRoot<Rootable![ExecutorInner<'_>]>);
 impl fmt::Debug for StashedExecutor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("StashedExecutor")
-            .field(&self.0.as_ptr())
+            .field(&self.0.id())
             .finish()
     }
 }
@@ -266,8 +258,8 @@ impl Fetchable for StashedFunction {
 pub enum StashedValue {
     Nil,
     Boolean(bool),
-    Integer(i64),
-    Number(f64),
+    Integer(Integer),
+    Number(Number),
     String(StashedString),
     Table(StashedTable),
     Function(StashedFunction),
@@ -301,14 +293,14 @@ impl From<bool> for StashedValue {
     }
 }
 
-impl From<i64> for StashedValue {
-    fn from(v: i64) -> StashedValue {
+impl From<Integer> for StashedValue {
+    fn from(v: Integer) -> StashedValue {
         StashedValue::Integer(v)
     }
 }
 
-impl From<f64> for StashedValue {
-    fn from(v: f64) -> StashedValue {
+impl From<Number> for StashedValue {
+    fn from(v: Number) -> StashedValue {
         StashedValue::Number(v)
     }
 }

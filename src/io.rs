@@ -54,6 +54,8 @@ pub fn buffered_read<R: Read>(r: R) -> Result<BufReader<R>, io::Error> {
 
 #[cfg(test)]
 mod tests {
+    use std::{vec, vec::Vec};
+
     use super::*;
 
     #[test]

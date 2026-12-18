@@ -1,0 +1,18 @@
+[package]
+name = "gc-arena-derive"
+description = "proc-macro support for gc-arena"
+version = "0.5.3"
+authors = ["kyren <catherine@kyju.org>", "moulins", "Aaron Hill <aa1ronham@gmail.com>"]
+edition = "2021"
+license = "MIT"
+
+repository = "https://github.com/kyren/gc-arena"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1.0.56"
+quote = "1.0.26"
+syn = { version = "2.0.17", features = ["default", "visit-mut"] }
+synstructure = "0.13"

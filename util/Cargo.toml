@@ -15,4 +15,6 @@ gc-arena.workspace = true
 piccolo.workspace = true
 
 [features]
-default = ["serde"]
+default = ["std", "serde"]
+std = ["piccolo/std", "serde?/std", "thiserror/std"]
+serde = ["dep:serde"]

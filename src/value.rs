@@ -1,8 +1,10 @@
-use std::{f64, fmt, i64};
+use core::fmt;
 
 use gc_arena::{Collect, Gc};
 
-use crate::{Callback, Closure, Constant, Function, String, Table, Thread, UserData};
+use crate::{
+    Callback, Closure, Constant, Function, Integer, Number, String, Table, Thread, UserData,
+};
 
 /// The single data type for all Lua variables.
 ///
@@ -12,8 +14,8 @@ use crate::{Callback, Closure, Constant, Function, String, Table, Thread, UserDa
 pub enum Value<'gc> {
     Nil,
     Boolean(bool),
-    Integer(i64),
-    Number(f64),
+    Integer(Integer),
+    Number(Number),
     String(String<'gc>),
     Table(Table<'gc>),
     Function(Function<'gc>),
@@ -56,23 +58,23 @@ impl<'gc> Value<'gc> {
         struct ValueDisplay<'gc>(Value<'gc>);
 
         impl<'gc> fmt::Display for ValueDisplay<'gc> {
-            fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> std::fmt::Result {
+            fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> core::fmt::Result {
                 match self.0 {
                     Value::Nil => write!(fmt, "nil"),
                     Value::Boolean(b) => write!(fmt, "{}", b),
                     Value::Integer(i) => write!(fmt, "{}", i),
                     Value::Number(f) => write!(fmt, "{}", f),
                     Value::String(s) => write!(fmt, "{}", s.display_lossy()),
-                    Value::Table(t) => write!(fmt, "<table {:p}>", Gc::as_ptr(t.into_inner())),
+                    Value::Table(t) => write!(fmt, "<table {:p}>", Gc::id(t.into_inner())),
                     Value::Function(Function::Closure(c)) => {
-                        write!(fmt, "<function {:p}>", Gc::as_ptr(c.into_inner()))
+                        write!(fmt, "<function {:p}>", Gc::id(c.into_inner()))
                     }
                     Value::Function(Function::Callback(c)) => {
-                        write!(fmt, "<function {:p}>", Gc::as_ptr(c.into_inner()))
+                        write!(fmt, "<function {:p}>", Gc::id(c.into_inner()))
                     }
-                    Value::Thread(t) => write!(fmt, "<thread {:p}>", Gc::as_ptr(t.into_inner())),
+                    Value::Thread(t) => write!(fmt, "<thread {:p}>", Gc::id(t.into_inner())),
                     Value::UserData(u) => {
-                        write!(fmt, "<userdata {:p}>", Gc::as_ptr(u.into_inner()))
+                        write!(fmt, "<userdata {:p}>", Gc::id(u.into_inner()))
                     }
                 }
             }
@@ -85,30 +87,30 @@ impl<'gc> Value<'gc> {
         struct ShallowDebug<'gc>(Value<'gc>);
 
         impl<'gc> fmt::Debug for ShallowDebug<'gc> {
-            fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> std::fmt::Result {
+            fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> core::fmt::Result {
                 match self.0 {
                     Value::Table(t) => {
-                        write!(fmt, "Value::Table({:p})", Gc::as_ptr(t.into_inner()))
+                        write!(fmt, "Value::Table({:p})", Gc::id(t.into_inner()))
                     }
                     Value::Function(Function::Closure(c)) => {
                         write!(
                             fmt,
                             "Value::Function(Function::Closure({:p}))",
-                            Gc::as_ptr(c.into_inner())
+                            Gc::id(c.into_inner())
                         )
                     }
                     Value::Function(Function::Callback(c)) => {
                         write!(
                             fmt,
                             "Value::Function(Function::Callback({:p}))",
-                            Gc::as_ptr(c.into_inner())
+                            Gc::id(c.into_inner())
                         )
                     }
                     Value::Thread(t) => {
-                        write!(fmt, "Value::Thread({:p})", Gc::as_ptr(t.into_inner()))
+                        write!(fmt, "Value::Thread({:p})", Gc::id(t.into_inner()))
                     }
                     Value::UserData(u) => {
-                        write!(fmt, "Value::UserData({:p})", Gc::as_ptr(u.into_inner()))
+                        write!(fmt, "Value::UserData({:p})", Gc::id(u.into_inner()))
                     }
                     v => write!(fmt, "{:?}", v),
                 }
@@ -139,12 +141,12 @@ impl<'gc> Value<'gc> {
     }
 
     /// Interprets Numbers, Integers, and Strings as a Number, if possible.
-    pub fn to_number(self) -> Option<f64> {
+    pub fn to_number(self) -> Option<Number> {
         self.to_constant().and_then(|c| c.to_number())
     }
 
     /// Interprets Numbers, Integers, and Strings as an Integer, if possible.
-    pub fn to_integer(self) -> Option<i64> {
+    pub fn to_integer(self) -> Option<Integer> {
         self.to_constant().and_then(|c| c.to_integer())
     }
 
@@ -154,8 +156,8 @@ impl<'gc> Value<'gc> {
     /// returned string will always be the same as what [`Value::display`] would display.
     pub fn into_string(self, ctx: crate::Context<'gc>) -> Option<String<'gc>> {
         match self {
-            Value::Integer(i) => Some(ctx.intern(i.to_string().as_bytes())),
-            Value::Number(n) => Some(ctx.intern(n.to_string().as_bytes())),
+            Value::Integer(i) => Some(intern_display(ctx, i)),
+            Value::Number(n) => Some(intern_display(ctx, n)),
             Value::String(s) => Some(s),
             _ => None,
         }
@@ -184,20 +186,57 @@ impl<'gc> Value<'gc> {
     }
 }
 
+/// Convert any number to a string without allocating temporary memory.
+pub(crate) fn intern_display<'gc>(ctx: crate::Context<'gc>, v: impl fmt::Display) -> String<'gc> {
+    let mut len = ByteCounter(0);
+    let _ = fmt::write(&mut len, format_args!("{v}"));
+    ctx.build_string(len.0, |buffer| {
+        let _ = fmt::write(&mut ByteWriter(buffer), format_args!("{v}"));
+    })
+}
+
+/// Counts the bytes of everything that is written to it.
+pub(crate) struct ByteCounter(pub usize);
+
+impl fmt::Write for ByteCounter {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0 = self.0.checked_add(s.len()).ok_or(fmt::Error)?;
+        Ok(())
+    }
+}
+
+/// Writes to the start of a slice, and advances it.
+pub(crate) struct ByteWriter<'a>(pub &'a mut [u8]);
+
+impl<'a> ByteWriter<'a> {
+    pub fn write_bytes(&mut self, bytes: &[u8]) {
+        let (start, end) = core::mem::take(&mut self.0).split_at_mut(bytes.len());
+        start.copy_from_slice(bytes);
+        self.0 = end;
+    }
+}
+
+impl<'a> fmt::Write for ByteWriter<'a> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.write_bytes(s.as_bytes());
+        Ok(())
+    }
+}
+
 impl<'gc> From<bool> for Value<'gc> {
     fn from(v: bool) -> Value<'gc> {
         Value::Boolean(v)
     }
 }
 
-impl<'gc> From<i64> for Value<'gc> {
-    fn from(v: i64) -> Value<'gc> {
+impl<'gc> From<Integer> for Value<'gc> {
+    fn from(v: Integer) -> Value<'gc> {
         Value::Integer(v)
     }
 }
 
-impl<'gc> From<f64> for Value<'gc> {
-    fn from(v: f64) -> Value<'gc> {
+impl<'gc> From<Number> for Value<'gc> {
+    fn from(v: Number) -> Value<'gc> {
         Value::Number(v)
     }
 }
@@ -262,6 +301,7 @@ impl<'gc> From<UserData<'gc>> for Value<'gc> {
 #[cfg(test)]
 mod tests {
     use gc_arena::Rootable;
+    use std::prelude::rust_2021::*;
 
     use crate::table::Table;
     use crate::{Lua, UserData};

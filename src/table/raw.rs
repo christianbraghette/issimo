@@ -1,11 +1,12 @@
-use std::{fmt, hash::Hash, i64, mem};
+use core::{fmt, mem};
 
-use allocator_api2::vec;
-use gc_arena::{allocator_api::MetricsAlloc, Collect, Gc, Mutation};
-use hashbrown::{hash_map, HashMap};
+use gc_arena::{metrics::MemoryError, Collect, Gc, GcVec, Mutation};
 use thiserror::Error;
 
-use crate::{Callback, Closure, Function, String, Table, Thread, UserData, Value};
+use crate::{
+    num::number_to_integer, string::ptr_hash, Callback, Closure, Function, Integer, Number, String,
+    Table, Thread, UserData, Value,
+};
 
 #[derive(Debug, Copy, Clone, Error)]
 pub enum InvalidTableKey {
@@ -13,6 +14,38 @@ pub enum InvalidTableKey {
     IsNaN,
     #[error("table key is Nil")]
     IsNil,
+}
+
+/// An error from setting a value in a table, in which case the table has not been modified.
+#[derive(Debug, Copy, Clone, Error)]
+pub enum TableError {
+    #[error("invalid table key")]
+    InvalidKey(#[from] InvalidTableKey),
+    #[error("not enough memory")]
+    OutOfMemory(#[from] MemoryError),
+}
+
+/// Whether an operation has to succeed even if it exceeds the memory limit.
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum Limit {
+    Enforce,
+    Ignore,
+}
+
+fn resize_vec<'gc, T: Copy>(
+    mc: &Mutation<'gc>,
+    vec: &mut GcVec<'gc, T>,
+    len: usize,
+    value: T,
+    limit: Limit,
+) -> Result<(), MemoryError> {
+    match limit {
+        Limit::Enforce => vec.try_resize(mc, len, value),
+        Limit::Ignore => {
+            vec.resize(mc, len, value);
+            Ok(())
+        }
+    }
 }
 
 #[derive(Debug, Copy, Clone, Collect)]
@@ -31,136 +64,171 @@ pub enum NextValue<'gc> {
     NotFound,
 }
 
+/// The storage of a [`Table`], which has an array part and a map part.
+///
+/// The map part uses the same algorithm as PUC-Rio Lua, a chained scatter table with Brent's
+/// variation: all nodes are stored in a single array, colliding nodes are linked in a list, and a
+/// node which is not in its main position always collides with one which is. This performs well even
+/// when the map is completely full, so there is no need for any free space.
+///
+/// Unlike in PUC-Rio Lua the number of nodes does not have to be a power of two.
 #[derive(Collect)]
 #[collect(no_drop)]
 pub struct RawTable<'gc> {
-    array: vec::Vec<Value<'gc>, MetricsAlloc<'gc>>,
-    // TODO: It would be safer to use `hashbrown::HashTable` and access the inner raw table when
-    // necessary, but `HashTable` does not allow access to the inner raw table yet.
-    map: HashMap<Key<'gc>, Value<'gc>, (), MetricsAlloc<'gc>>,
-    #[collect(require_static)]
-    hash_builder: ahash::random_state::RandomState,
+    array: GcVec<'gc, Value<'gc>>,
+    nodes: GcVec<'gc, Node<'gc>>,
+    /// All nodes at or after this index have been used at least once since the last rehash.
+    last_free: usize,
+}
+
+#[derive(Copy, Clone, Collect)]
+#[collect(no_drop)]
+struct Node<'gc> {
+    /// Nodes with a non-nil value always have a live key.
+    key: Key<'gc>,
+    value: Value<'gc>,
+    /// The index of the next node in this chain plus one, or zero if this is the last one.
+    next: u32,
+}
+
+impl<'gc> Node<'gc> {
+    const EMPTY: Self = Node {
+        key: Key::Empty,
+        value: Value::Nil,
+        next: 0,
+    };
+
+    /// Returns the contents of this node if it is in use.
+    fn entry(&self) -> Option<(CanonicalKey<'gc>, Value<'gc>)> {
+        match self.key {
+            Key::Live(key) if !self.value.is_nil() => Some((key, self.value)),
+            _ => None,
+        }
+    }
 }
 
 impl<'gc> fmt::Debug for RawTable<'gc> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let array = self
+            .array
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (array_index_to_key(i), *v));
+        let map = self
+            .nodes
+            .iter()
+            .filter_map(|n| n.entry())
+            .map(|(k, v)| (k.to_value(), v));
         f.debug_map()
             .entries(
-                self.array
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| {
-                        (
-                            Value::Integer((i + 1).try_into().unwrap()).debug_shallow(),
-                            v.debug_shallow(),
-                        )
-                    })
-                    .chain({
-                        self.map.iter().filter_map(|(k, v)| {
-                            if let Key::Live(k) = k {
-                                Some((k.to_value().debug_shallow(), v.debug_shallow()))
-                            } else {
-                                None
-                            }
-                        })
-                    }),
+                array
+                    .chain(map)
+                    .map(|(k, v)| (k.debug_shallow(), v.debug_shallow())),
             )
             .finish()
     }
 }
 
 impl<'gc> RawTable<'gc> {
-    pub fn new(mc: &Mutation<'gc>) -> Self {
-        Self::with_capacity(mc, 0, 0)
+    /// Create an empty table, this does not allocate.
+    pub fn new() -> Self {
+        Self {
+            array: GcVec::new(),
+            nodes: GcVec::new(),
+            last_free: 0,
+        }
     }
 
-    pub fn with_capacity(mc: &Mutation<'gc>, array_capacity: usize, map_capacity: usize) -> Self {
-        let mut array = vec::Vec::new_in(MetricsAlloc::new(mc));
-        array.resize(array_capacity, Value::Nil);
-
-        let map = HashMap::with_capacity_and_hasher_in(map_capacity, (), MetricsAlloc::new(mc));
-
-        let hash_builder = ahash::random_state::RandomState::new();
-
-        Self {
-            array,
-            map,
-            hash_builder,
-        }
+    pub fn with_capacity(
+        mc: &Mutation<'gc>,
+        array_capacity: usize,
+        map_capacity: usize,
+    ) -> Result<Self, MemoryError> {
+        let mut this = Self::new();
+        this.array.try_resize(mc, array_capacity, Value::Nil)?;
+        this.resize_map(mc, map_capacity, Limit::Enforce)?;
+        Ok(this)
     }
 
     pub fn get(&self, key: Value<'gc>) -> Value<'gc> {
+        if let Value::String(s) = key {
+            return self.get_key(CanonicalKey::String(s));
+        }
+
         if let Some(index) = to_array_index(key) {
-            if index < self.array.len() {
-                return self.array[index];
+            if let Some(v) = self.array.get(index) {
+                return *v;
             }
         }
 
-        if let Ok(key) = CanonicalKey::new(key) {
-            if let Some((_, v)) = self
-                .map
-                .raw_entry()
-                .from_hash(self.hash_builder.hash_one(key), |k| k.eq(key))
-            {
-                *v
-            } else {
-                Value::Nil
-            }
-        } else {
-            Value::Nil
+        match CanonicalKey::new(key) {
+            Ok(key) => self.get_key(key),
+            Err(_) => Value::Nil,
+        }
+    }
+
+    /// Get a value from the map part of the table.
+    fn get_key(&self, key: CanonicalKey<'gc>) -> Value<'gc> {
+        match self.find(key) {
+            Some(i) => self.nodes[i].value,
+            None => Value::Nil,
         }
     }
 
     pub fn set(
         &mut self,
+        mc: &Mutation<'gc>,
+        key: Value<'gc>,
+        value: Value<'gc>,
+    ) -> Result<Value<'gc>, TableError> {
+        self.set_with(mc, key, value, Limit::Enforce)
+    }
+
+    /// Like [`RawTable::set`], but allowed to exceed the memory limit.
+    pub fn set_unlimited(
+        &mut self,
+        mc: &Mutation<'gc>,
         key: Value<'gc>,
         value: Value<'gc>,
     ) -> Result<Value<'gc>, InvalidTableKey> {
+        self.set_with(mc, key, value, Limit::Ignore)
+            .map_err(|e| match e {
+                TableError::InvalidKey(e) => e,
+                TableError::OutOfMemory(_) => unreachable!(),
+            })
+    }
+
+    fn set_with(
+        &mut self,
+        mc: &Mutation<'gc>,
+        key: Value<'gc>,
+        value: Value<'gc>,
+        limit: Limit,
+    ) -> Result<Value<'gc>, TableError> {
         // If the key is an array candidate and less than the current length of the array, it will
         // go there.
         let index_key = to_array_index(key);
         if let Some(index) = index_key {
-            if index < self.array.len() {
-                return Ok(mem::replace(&mut self.array[index], value));
+            if let Some(v) = self.array.get_mut(index) {
+                return Ok(mem::replace(v, value));
             }
         }
 
-        let table_key = CanonicalKey::new(key)?;
-        let hash = self.hash_builder.hash_one(table_key);
+        let key = CanonicalKey::new(key)?;
 
-        // If the value is nil then we are removing from the map part, which cannot fail.
-        if value.is_nil() {
-            return Ok(
-                if let hash_map::RawEntryMut::Occupied(mut occupied) = self
-                    .map
-                    .raw_entry_mut()
-                    .from_hash(hash, |k| k.eq(table_key))
-                {
-                    let (k, v) = occupied.get_key_value_mut();
-                    if let Some(dead) = k.kill() {
-                        *k = dead;
-                    }
-                    mem::take(v)
-                } else {
-                    Value::Nil
-                },
-            );
+        if let Some(i) = self.find(key) {
+            let node = &mut self.nodes[i];
+            // If the value is nil then we are removing this entry, otherwise the key may have to be
+            // resurrected if it is dead.
+            node.key = if value.is_nil() {
+                key.kill()
+            } else {
+                Key::Live(key)
+            };
+            return Ok(mem::replace(&mut node.value, value));
         }
 
-        // If there is an existing entry in the map part, replace it, otherwise try to fit a new
-        // entry.
-        let raw_map = self.map.raw_table_mut();
-        if let Some(bucket) = raw_map.find(hash, |(k, _)| k.eq(table_key)) {
-            let (k, v) = unsafe { bucket.as_mut() };
-            if k.is_dead_key() {
-                // Resurrect the key if it is dead.
-                *k = Key::Live(table_key);
-            }
-            return Ok(mem::replace(v, value));
-        } else if raw_map
-            .try_insert_no_grow(hash, (Key::Live(table_key), value))
-            .is_ok()
-        {
+        if value.is_nil() || self.insert_no_grow(key, value) {
             return Ok(Value::Nil);
         }
 
@@ -170,89 +238,84 @@ impl<'gc> RawTable<'gc> {
         if let Some(index_key) = index_key {
             // We have an array-candidate key, so we'd like to grow the array and place it there,
             // if possible.
-
-            // First, we find the total count of array candidate elements across the array part, the
-            // map part, and the newly inserted key.
-
-            const USIZE_BITS: usize = mem::size_of::<usize>() * 8;
-
-            // Count of array-candidate elements based on the highest bit in the index
-            let mut array_counts = [0; USIZE_BITS];
-            // Total count of all array-candidate elements
-            let mut array_total = 0;
-
-            for (i, e) in self.array.iter().enumerate() {
-                if !e.is_nil() {
-                    array_counts[highest_bit(i)] += 1;
-                    array_total += 1;
-                }
-            }
-
-            for (&key, &value) in &self.map {
-                if !value.is_nil() {
-                    if let Some(i) = to_array_index(
-                        key.live_key()
-                            .expect("dead keys must have Nil values")
-                            .to_value(),
-                    ) {
-                        array_counts[highest_bit(i)] += 1;
-                        array_total += 1;
-                    }
-                }
-            }
-
-            array_counts[highest_bit(index_key)] += 1;
-            array_total += 1;
-
-            // Then, we compute the new optimal size for the array by finding the largest array size
-            // such that at least half of the elements in the array would be in use.
-
-            let mut optimal_size = 0;
-            let mut total = 0;
-            for i in 0..USIZE_BITS {
-                if (1 << i) / 2 >= array_total {
-                    break;
-                }
-
-                if array_counts[i] > 0 {
-                    total += array_counts[i];
-                    if total > (1 << i) / 2 {
-                        optimal_size = 1 << i;
-                    }
-                }
-            }
-
-            // If we can fit our new key in an optimally sized array, resize the array and do that.
+            let optimal_size = self.optimal_array_size(index_key);
             if optimal_size > index_key {
-                self.grow_array(optimal_size - self.array.len());
+                self.resize_array(mc, optimal_size, limit)?;
                 // If the value is non-nil, it should have been replaced in the map part without
-                // needing to grow growing.
+                // needing to grow.
                 debug_assert!(self.array[index_key].is_nil());
                 self.array[index_key] = value;
                 return Ok(Value::Nil);
             }
         }
 
-        // If we can't grow the array, we need to grow the map and place the key there. We
-        // explicitly double the size of the map.
-        self.reserve_map(self.map.len().max(1));
-
-        // Now we can insert the new key value pair
-        self.map
-            .raw_table_mut()
-            .try_insert_no_grow(hash, (Key::Live(table_key), value))
-            .unwrap();
-
+        // If we can't grow the array, we need to grow the map and place the key there. This always
+        // leaves enough space to make the cost of rehashing amortized over the next insertions.
+        let len = self.map_len();
+        self.resize_map(mc, len + (len / 2).max(1), limit)?;
+        let inserted = self.insert_no_grow(key, value);
+        assert!(inserted);
         Ok(Value::Nil)
+    }
+
+    /// Compute the optimal size for the array part after adding a new key, by finding the largest
+    /// array size such that at least half of the elements in the array would be in use.
+    fn optimal_array_size(&self, new_index: usize) -> usize {
+        // First, we find the total count of array candidate elements across the array part, the
+        // map part, and the newly inserted key.
+
+        const USIZE_BITS: usize = usize::BITS as usize;
+
+        // Count of array-candidate elements based on the highest bit in the index
+        let mut array_counts = [0usize; USIZE_BITS];
+        // Total count of all array-candidate elements
+        let mut array_total = 0;
+
+        let mut count = |i: usize| {
+            array_counts[highest_bit(i)] += 1;
+            array_total += 1;
+        };
+
+        for (i, e) in self.array.iter().enumerate() {
+            if !e.is_nil() {
+                count(i);
+            }
+        }
+        for (key, _) in self.nodes.iter().filter_map(|n| n.entry()) {
+            if let Some(i) = key.to_array_index() {
+                count(i);
+            }
+        }
+        count(new_index);
+
+        let mut optimal_size = 0;
+        let mut total = 0;
+        for i in 0..USIZE_BITS {
+            if (1usize << i) / 2 >= array_total {
+                break;
+            }
+
+            if array_counts[i] > 0 {
+                total += array_counts[i];
+                if total > (1 << i) / 2 {
+                    optimal_size = 1 << i;
+                }
+            }
+        }
+        optimal_size
     }
 
     /// Returns a 'border' for this table.
     ///
     /// See [`Table::length`] for a more full description of what this means.
-    pub fn length(&self) -> i64 {
+    pub fn length(&self) -> Integer {
         // Binary search for a border. Entry at max must be Nil, min must be 0 or entry at min must
         // be != Nil.
-        fn binary_search<F: Fn(i64) -> bool>(mut min: i64, mut max: i64, is_nil: F) -> i64 {
+        fn binary_search<F: Fn(Integer) -> bool>(
+            mut min: Integer,
+            mut max: Integer,
+            is_nil: F,
+        ) -> Integer {
             while max - min > 1 {
                 let mid = min + (max - min) / 2;
                 if is_nil(mid) {
@@ -264,12 +327,13 @@ impl<'gc> RawTable<'gc> {
             min
         }
 
-        let array_len: i64 = self.array.len().try_into().unwrap();
+        let array_len: Integer = self.array.len().try_into().unwrap();
+        let is_nil_in_map = |i| self.get_key(CanonicalKey::Integer(i)).is_nil();
 
-        if !self.array.is_empty() && self.array[array_len as usize - 1].is_nil() {
+        if self.array.last().is_some_and(|v| v.is_nil()) {
             // If the array part ends in a Nil, there must be a border inside it
             binary_search(0, array_len, |i| self.array[i as usize - 1].is_nil())
-        } else if self.map.is_empty() {
+        } else if self.nodes.is_empty() || array_len == Integer::MAX {
             // If the array part does not end in a nil but the map part is empty, then the array
             // length is a border.
             array_len
@@ -277,41 +341,20 @@ impl<'gc> RawTable<'gc> {
             // Otherwise, we check the map part for a border. We need to find some nil value in the
             // map part as the max for a binary search.
             let min = array_len;
-            let mut max = array_len.checked_add(1).unwrap();
-            while self
-                .map
-                .raw_entry()
-                .from_hash(
-                    self.hash_builder.hash_one(CanonicalKey::Integer(max)),
-                    |k| k.eq(CanonicalKey::Integer(max)),
-                )
-                .is_some_and(|(_, v)| !v.is_nil())
-            {
-                if max == i64::MAX {
+            let mut max = array_len + 1;
+            while !is_nil_in_map(max) {
+                if max == Integer::MAX {
                     // If we can't find a nil entry by doubling, then the table is pathological. We
-                    // return the favor with a pathological answer: i64::MAX + 1 can't exist in the
-                    // table, therefore it is Nil, so since the table contains i64::MAX, i64::MAX is
-                    // a border.
-                    return i64::MAX;
-                } else if let Some(double_max) = max.checked_mul(2) {
-                    max = double_max;
-                } else {
-                    max = i64::MAX;
+                    // return the favor with a pathological answer: Integer::MAX + 1 can't exist in
+                    // the table, therefore it is Nil, so since the table contains Integer::MAX,
+                    // Integer::MAX is a border.
+                    return Integer::MAX;
                 }
+                max = max.saturating_mul(2);
             }
 
             // We have found a max where table[max] == nil, so we can now binary search
-            binary_search(min, max, |i| {
-                match self
-                    .map
-                    .raw_entry()
-                    .from_hash(self.hash_builder.hash_one(CanonicalKey::Integer(i)), |k| {
-                        k.eq(CanonicalKey::Integer(i))
-                    }) {
-                    Some((_, v)) => v.is_nil(),
-                    None => true,
-                }
-            })
+            binary_search(min, max, is_nil_in_map)
         }
     }
 
@@ -319,86 +362,43 @@ impl<'gc> RawTable<'gc> {
     ///
     /// See [`Table::next`] for a more full description of what this means.
     pub fn next(&self, key: Value<'gc>) -> NextValue<'gc> {
-        // `start_index` being set means that we will scan for the first non-nil entry greater than
-        // or equal to this (0-based) index.
-        let start_index = if let Some(index_key) = to_array_index(key) {
-            if index_key < self.array.len() {
-                // In order to satisfy our rule that setting an entry to `Nil` is always allowed
-                // during iteration, we must allow being provided a missing entry in the array
-                // portion.
-                Some(index_key + 1)
-            } else {
-                None
-            }
-        } else if key.is_nil() {
+        // The array part is always first in our iteration order, followed by the nodes of the map
+        // part.
+        let array_start = if key.is_nil() {
             Some(0)
         } else {
-            None
+            // In order to satisfy our rule that setting an entry to `Nil` is always allowed during
+            // iteration, we must allow being provided a missing entry in the array portion.
+            to_array_index(key)
+                .filter(|&i| i < self.array.len())
+                .map(|i| i + 1)
         };
 
-        let raw_table = self.map.raw_table();
-
-        // If `start_index` is set, then we search the array portion past `start_index` for any
-        // non-nil values, otherwise we return the first entry with a non-nil value in the map
-        // portion (which always follows the array portion in our iteration order).
-        if let Some(start_index) = start_index {
-            for i in start_index..self.array.len() {
-                if !self.array[i].is_nil() {
+        let map_start = if let Some(start) = array_start {
+            for (i, &value) in self.array.iter().enumerate().skip(start) {
+                if !value.is_nil() {
                     return NextValue::Found {
-                        key: Value::Integer((i + 1).try_into().unwrap()),
-                        value: self.array[i],
+                        key: array_index_to_key(i),
+                        value,
                     };
                 }
             }
-
-            unsafe {
-                for bucket_index in 0..raw_table.buckets() {
-                    if raw_table.is_bucket_full(bucket_index) {
-                        let (key, value) = *raw_table.bucket(bucket_index).as_ref();
-                        if !value.is_nil() {
-                            return NextValue::Found {
-                                key: key
-                                    .live_key()
-                                    .expect("dead keys must have e values")
-                                    .to_value(),
-                                value,
-                            };
-                        }
-                    }
-                }
+            0
+        } else {
+            // This also finds entries which have been set to `Nil`.
+            match CanonicalKey::new(key).ok().and_then(|k| self.find(k)) {
+                Some(i) => i + 1,
+                None => return NextValue::NotFound,
             }
+        };
 
-            return NextValue::Last;
+        match self.nodes[map_start..].iter().find_map(|n| n.entry()) {
+            Some((key, value)) => NextValue::Found {
+                key: key.to_value(),
+                value,
+            },
+            None => NextValue::Last,
         }
-
-        // Otherwise, if we were given a key present in the map portion, we return the key following
-        // it in bucket order.
-        if let Ok(table_key) = CanonicalKey::new(key) {
-            if let Some(bucket) = raw_table.find(self.hash_builder.hash_one(table_key), |(k, _)| {
-                k.eq(table_key)
-            }) {
-                unsafe {
-                    let bucket_index = raw_table.bucket_index(&bucket);
-                    for i in bucket_index + 1..raw_table.buckets() {
-                        if raw_table.is_bucket_full(i) {
-                            let (key, value) = *raw_table.bucket(i).as_ref();
-                            if !value.is_nil() {
-                                return NextValue::Found {
-                                    key: key
-                                        .live_key()
-                                        .expect("dead keys must have Nil values")
-                                        .to_value(),
-                                    value,
-                                };
-                            }
-                        }
-                    }
-                }
-                return NextValue::Last;
-            }
-        }
-
-        NextValue::NotFound
     }
 
     /// Return the array part of the table as a slice.
@@ -432,59 +432,179 @@ impl<'gc> RawTable<'gc> {
 
     /// Grow the array part of the table to accommodate for at *least* `additional` more elements.
     ///
-    /// The array part always has a length equal to its capacity, but may have trailing nil values
-    /// at the end.
+    /// The array part may have trailing nil values at the end.
     ///
     /// The map part of the table is forbidden from having keys that could be in the array part, so
     /// this may move elements from the map part of the table into the array part.
-    pub fn grow_array(&mut self, additional: usize) {
-        self.array.reserve(additional);
-        self.array.resize(self.array.capacity(), Value::Nil);
+    pub fn grow_array(&mut self, mc: &Mutation<'gc>, additional: usize) -> Result<(), MemoryError> {
+        if additional > 0 {
+            let len = self.array.len();
+            let new_len = len.saturating_add(additional);
+            self.resize_array(mc, new_len.max(len + len / 2).max(4), Limit::Enforce)?;
+        }
+        Ok(())
+    }
+
+    fn resize_array(
+        &mut self,
+        mc: &Mutation<'gc>,
+        new_len: usize,
+        limit: Limit,
+    ) -> Result<(), MemoryError> {
+        debug_assert!(new_len >= self.array.len());
+        resize_vec(mc, &mut self.array, new_len, Value::Nil, limit)?;
 
         // We need to take any newly valid array keys from the map part.
-        self.map.retain(|k, v| {
-            if v.is_nil() {
-                // If our entry is dead, remove it.
-                return false;
-            }
-
-            let key = k.live_key().expect("all dead keys should have a Nil value");
-
-            // If our live key is an array index that fits in the array portion, move the entry to
-            // the array portion.
-            if let Some(i) = to_array_index(key.to_value()) {
-                if i < self.array.len() {
-                    self.array[i] = *v;
-                    return false;
+        let mut moved = false;
+        for node in self.nodes.iter_mut() {
+            if let Some(i) = node.entry().and_then(|(key, _)| key.to_array_index()) {
+                if let Some(v) = self.array.get_mut(i) {
+                    *v = mem::take(&mut node.value);
+                    moved = true;
                 }
             }
-
-            true
-        });
+        }
+        if moved {
+            // This only releases unused memory, so it does not matter if it fails.
+            let _ = self.resize_map(mc, self.map_len(), limit);
+        }
+        Ok(())
     }
 
     /// Reserve space in the map part of the table for at least `additional` more elements.
-    pub fn reserve_map(&mut self, additional: usize) {
-        if additional > self.map.capacity() - self.map.len() {
-            // We always filter out all dead keys when growing the map.
-            self.map.retain(|_, v| !v.is_nil());
-
-            self.map.raw_table_mut().reserve(additional, |(key, _)| {
-                self.hash_builder.hash_one(
-                    key.live_key()
-                        .expect("all keys must be live when table is grown"),
-                )
-            });
+    pub fn reserve_map(
+        &mut self,
+        mc: &Mutation<'gc>,
+        additional: usize,
+    ) -> Result<(), MemoryError> {
+        let free = self.nodes[..self.last_free]
+            .iter()
+            .filter(|n| matches!(n.key, Key::Empty))
+            .count();
+        if additional > free {
+            let len = self.map_len().saturating_add(additional);
+            self.resize_map(mc, len, Limit::Enforce)?;
         }
+        Ok(())
+    }
+
+    /// Count the used entries in the map part.
+    fn map_len(&self) -> usize {
+        self.nodes.iter().filter(|n| !n.value.is_nil()).count()
+    }
+
+    /// Change the number of nodes in the map part, which must be enough for all of the entries. This
+    /// also removes all of the dead keys. Nothing is changed if this returns an error.
+    fn resize_map(
+        &mut self,
+        mc: &Mutation<'gc>,
+        size: usize,
+        limit: Limit,
+    ) -> Result<(), MemoryError> {
+        if !u32::try_from(size).is_ok_and(|s| s < u32::MAX) {
+            return Err(mc.metrics().out_of_memory());
+        }
+        let mut nodes = GcVec::new();
+        resize_vec(mc, &mut nodes, size, Node::EMPTY, limit)?;
+        let old_nodes = mem::replace(&mut self.nodes, nodes);
+        self.last_free = size;
+        for (key, value) in old_nodes.iter().filter_map(|n| n.entry()) {
+            let inserted = self.insert_no_grow(key, value);
+            assert!(inserted);
+        }
+        old_nodes.free(mc);
+        Ok(())
+    }
+
+    /// The index of the first node to check when looking for a key. There must be at least one node.
+    #[inline]
+    fn main_position(&self, key: CanonicalKey<'gc>) -> usize {
+        // This maps the hash to the range without requiring a division or a power of two.
+        ((key.hash() as u64 * self.nodes.len() as u64) >> 32) as usize
+    }
+
+    /// Find the node for a key, even if it is dead.
+    #[inline]
+    fn find(&self, key: CanonicalKey<'gc>) -> Option<usize> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let mut i = self.main_position(key);
+        loop {
+            let node = &self.nodes[i];
+            if node.key.matches(key) {
+                return Some(i);
+            }
+            i = node.next.checked_sub(1)? as usize;
+        }
+    }
+
+    /// Insert a key which is not in the map, returns false if there is no space for it.
+    fn insert_no_grow(&mut self, key: CanonicalKey<'gc>, value: Value<'gc>) -> bool {
+        debug_assert!(!value.is_nil());
+        if self.nodes.is_empty() {
+            return false;
+        }
+
+        let main = self.main_position(key);
+        let Some((other_key, _)) = self.nodes[main].entry() else {
+            // The main position is free. If it has been used before it can still be in the middle of
+            // some chain, so `next` must not be changed.
+            let node = &mut self.nodes[main];
+            node.key = Key::Live(key);
+            node.value = value;
+            return true;
+        };
+
+        // Find a node which is not part of any chain.
+        let free = loop {
+            let Some(i) = self.last_free.checked_sub(1) else {
+                return false;
+            };
+            self.last_free = i;
+            if matches!(self.nodes[i].key, Key::Empty) {
+                break i;
+            }
+        };
+
+        let other_main = self.main_position(other_key);
+        if other_main == main {
+            // The other node is in its main position, so the new one goes into the free node.
+            self.nodes[free] = Node {
+                key: Key::Live(key),
+                value,
+                next: self.nodes[main].next,
+            };
+            self.nodes[main].next = free as u32 + 1;
+        } else {
+            // The other node is not in its main position, so move it to the free node to make space
+            // for the new one.
+            let mut previous = other_main;
+            loop {
+                let next = self.nodes[previous].next as usize - 1;
+                if next == main {
+                    break;
+                }
+                previous = next;
+            }
+            self.nodes[previous].next = free as u32 + 1;
+            self.nodes[free] = self.nodes[main];
+            self.nodes[main] = Node {
+                key: Key::Live(key),
+                value,
+                next: 0,
+            };
+        }
+        true
     }
 }
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Collect)]
+#[derive(Debug, Copy, Clone, Collect)]
 #[collect(no_drop)]
 enum CanonicalKey<'gc> {
     Boolean(bool),
-    Integer(i64),
-    Number(u64),
+    Integer(Integer),
+    Number(u32),
     String(String<'gc>),
     Table(Table<'gc>),
     Closure(Closure<'gc>),
@@ -500,14 +620,16 @@ impl<'gc> CanonicalKey<'gc> {
                 return Err(InvalidTableKey::IsNil);
             }
             Value::Number(n) => {
-                // NaN keys are disallowed, f64 keys where their closest i64 representation is equal
-                // to themselves when cast back to f64 are considered integer keys.
+                // NaN keys are disallowed, float keys which are exactly equal to some integer are
+                // considered integer keys.
                 if n.is_nan() {
                     return Err(InvalidTableKey::IsNaN);
-                } else if let Some(i) = f64_to_i64(n) {
+                } else if let Some(i) = number_to_integer(n) {
                     CanonicalKey::Integer(i)
                 } else {
-                    CanonicalKey::Number(canonical_float_bytes(n))
+                    // Zeros are integers, so all of the remaining numbers are only equal if they
+                    // have the same bits.
+                    CanonicalKey::Number(n.to_bits())
                 }
             }
             Value::Boolean(b) => CanonicalKey::Boolean(b),
@@ -525,13 +647,73 @@ impl<'gc> CanonicalKey<'gc> {
         match self {
             CanonicalKey::Boolean(b) => b.into(),
             CanonicalKey::Integer(i) => i.into(),
-            CanonicalKey::Number(n) => f64::from_bits(n).into(),
+            CanonicalKey::Number(n) => Number::from_bits(n).into(),
             CanonicalKey::String(s) => s.into(),
             CanonicalKey::Table(t) => t.into(),
             CanonicalKey::Closure(c) => c.into(),
             CanonicalKey::Callback(c) => c.into(),
             CanonicalKey::Thread(t) => t.into(),
             CanonicalKey::UserData(u) => u.into(),
+        }
+    }
+
+    fn to_array_index(self) -> Option<usize> {
+        match self {
+            CanonicalKey::Integer(i) => to_array_index(Value::Integer(i)),
+            _ => None,
+        }
+    }
+
+    /// The identity of keys which are pointers to a GC object.
+    fn id(self) -> Option<*const ()> {
+        Some(match self {
+            CanonicalKey::Boolean(_) | CanonicalKey::Integer(_) | CanonicalKey::Number(_) => {
+                return None
+            }
+            CanonicalKey::String(s) => Gc::id(s.into_inner()),
+            CanonicalKey::Table(t) => Gc::id(t.into_inner()),
+            CanonicalKey::Closure(c) => Gc::id(c.into_inner()),
+            CanonicalKey::Callback(c) => Gc::id(c.into_inner()),
+            CanonicalKey::Thread(t) => Gc::id(t.into_inner()),
+            CanonicalKey::UserData(u) => Gc::id(u.into_inner()),
+        })
+    }
+
+    /// Only the highest bits are used for small tables, so they must be well distributed.
+    #[inline]
+    fn hash(self) -> u32 {
+        match self {
+            CanonicalKey::String(s) => s.stored_hash(),
+            CanonicalKey::Integer(i) => (i as u32).wrapping_mul(0x9e37_79b1),
+            CanonicalKey::Number(n) => (n ^ n >> 15).wrapping_mul(0x9e37_79b1),
+            CanonicalKey::Boolean(b) => (b as u32) << 31,
+            key => key.id().map_or(0, ptr_hash),
+        }
+    }
+
+    /// Returns the key to use for an entry which has been removed.
+    fn kill(self) -> Key<'gc> {
+        match self.id() {
+            Some(id) => Key::Dead(id),
+            None => Key::Live(self),
+        }
+    }
+}
+
+impl<'gc> PartialEq for CanonicalKey<'gc> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (CanonicalKey::String(a), CanonicalKey::String(b)) => a.fast_eq(b),
+            (CanonicalKey::Integer(a), CanonicalKey::Integer(b)) => a == b,
+            (CanonicalKey::Number(a), CanonicalKey::Number(b)) => a == b,
+            (CanonicalKey::Boolean(a), CanonicalKey::Boolean(b)) => a == b,
+            (CanonicalKey::Table(a), CanonicalKey::Table(b)) => a == b,
+            (CanonicalKey::Closure(a), CanonicalKey::Closure(b)) => a == b,
+            (CanonicalKey::Callback(a), CanonicalKey::Callback(b)) => a == b,
+            (CanonicalKey::Thread(a), CanonicalKey::Thread(b)) => a == b,
+            (CanonicalKey::UserData(a), CanonicalKey::UserData(b)) => a == b,
+            _ => false,
         }
     }
 }
@@ -546,102 +728,141 @@ impl<'gc> CanonicalKey<'gc> {
 #[derive(Debug, Copy, Clone, Collect)]
 #[collect(no_drop)]
 enum Key<'gc> {
+    /// This node has never been used.
+    Empty,
     Live(CanonicalKey<'gc>),
+    /// The object with this identity may have already been collected, and the same identity may even
+    /// belong to a new object. This is fine, as a dead key has no value: it can only be matched when
+    /// iterating (during which the key is still alive), or when inserting the new object (which can
+    /// take over this node, because it is already in the correct chain).
     Dead(#[collect(require_static)] *const ()),
 }
 
 impl<'gc> Key<'gc> {
-    fn kill(self) -> Option<Key<'gc>> {
-        if let Key::Live(v) = self {
-            match v {
-                CanonicalKey::Boolean(_) | CanonicalKey::Integer(_) | CanonicalKey::Number(_) => {
-                    None
-                }
-                CanonicalKey::String(s) => Some(Key::Dead(Gc::as_ptr(s.into_inner()) as *const ())),
-                CanonicalKey::Table(t) => Some(Key::Dead(Gc::as_ptr(t.into_inner()) as *const ())),
-                CanonicalKey::Closure(c) => {
-                    Some(Key::Dead(Gc::as_ptr(c.into_inner()) as *const ()))
-                }
-                CanonicalKey::Callback(c) => {
-                    Some(Key::Dead(Gc::as_ptr(c.into_inner()) as *const ()))
-                }
-                CanonicalKey::Thread(t) => Some(Key::Dead(Gc::as_ptr(t.into_inner()) as *const ())),
-                CanonicalKey::UserData(u) => {
-                    Some(Key::Dead(Gc::as_ptr(u.into_inner()) as *const ()))
-                }
-            }
-        } else {
-            Some(self)
-        }
-    }
-
-    fn is_dead_key(&self) -> bool {
-        self.live_key().is_none()
-    }
-
-    fn live_key(self) -> Option<CanonicalKey<'gc>> {
+    #[inline]
+    fn matches(self, key: CanonicalKey<'gc>) -> bool {
         match self {
-            Key::Live(v) => Some(v),
-            Key::Dead(_) => None,
-        }
-    }
-
-    fn eq(self, key: CanonicalKey<'gc>) -> bool {
-        match (self, key) {
-            (Key::Live(a), b) => a == b,
-            (Key::Dead(a), b) => match b {
-                CanonicalKey::String(s) => a == Gc::as_ptr(s.into_inner()) as *const (),
-                CanonicalKey::Table(t) => a == Gc::as_ptr(t.into_inner()) as *const (),
-                CanonicalKey::Closure(c) => a == Gc::as_ptr(c.into_inner()) as *const (),
-                CanonicalKey::Callback(c) => a == Gc::as_ptr(c.into_inner()) as *const (),
-                CanonicalKey::Thread(t) => a == Gc::as_ptr(t.into_inner()) as *const (),
-                CanonicalKey::UserData(u) => a == Gc::as_ptr(u.into_inner()) as *const (),
-                _ => false,
-            },
+            Key::Live(live) => live == key,
+            Key::Dead(id) => key.id() == Some(id),
+            Key::Empty => false,
         }
     }
 }
 
-// Returns the closest i64 to a given f64 such that casting the i64 back to an f64 results in an
-// equal value, if such an integer exists.
-fn f64_to_i64(n: f64) -> Option<i64> {
-    let i = n as i64;
-    if i as f64 == n {
-        Some(i)
-    } else {
-        None
-    }
-}
-
-// Parameter must not be NaN, should return a bit-pattern which is always equal when the
-// corresponding f64s are equal (-0.0 and 0.0 return the same bit pattern).
-fn canonical_float_bytes(f: f64) -> u64 {
-    assert!(!f.is_nan());
-    if f == 0.0 {
-        0.0f64.to_bits()
-    } else {
-        f.to_bits()
-    }
-}
-
-// If the given key can live in the array part of the table (integral value between 1 and
-// usize::MAX), returns the associated array index.
+// If the given key can live in the array part of the table (integral value greater than zero),
+// returns the associated array index.
+#[inline]
 fn to_array_index<'gc>(key: Value<'gc>) -> Option<usize> {
     let i = match key {
         Value::Integer(i) => i,
-        Value::Number(f) => f64_to_i64(f)?,
+        Value::Number(f) => number_to_integer(f)?,
         _ => return None,
     };
 
     if i > 0 {
-        Some(usize::try_from(i).ok()? - 1)
+        usize::try_from(i - 1).ok()
     } else {
         None
     }
+}
+
+fn array_index_to_key<'gc>(i: usize) -> Value<'gc> {
+    Value::Integer((i + 1).try_into().unwrap())
 }
 
 // Returns the place of the highest set bit in the given i, i = 0 returns 0, i = 1 returns 1, i = 2
 // returns 2, i = 3 returns 2, and so on.
 fn highest_bit(i: usize) -> usize {
     i.checked_ilog2().map(|i| i + 1).unwrap_or(0) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, mem, vec::Vec};
+
+    use crate::{num::Rng, Lua, Table, Value};
+
+    use super::*;
+
+    #[test]
+    fn node_size() {
+        if mem::size_of::<usize>() == 4 {
+            assert_eq!(mem::size_of::<Value>(), 8);
+            assert_eq!(mem::size_of::<Node>(), 20);
+        }
+    }
+
+    /// Compare the table with a `HashMap` after a random sequence of operations.
+    #[test]
+    fn random_operations() {
+        for seed in 0..20 {
+            let mut rng = Rng::from_seed(seed, 0);
+            // Use both dense and sparse integer keys.
+            let key_range = [10, 100, 1000, 1_000_000][seed as usize % 4];
+            let mut lua = Lua::empty();
+            let table = lua.enter(|ctx| ctx.stash(Table::new(&ctx)));
+            let mut model = HashMap::new();
+
+            for round in 0..40 {
+                lua.enter(|ctx| {
+                    let table = ctx.fetch(&table);
+                    for _ in 0..50 {
+                        let k = rng.next_in_range(-3, key_range);
+                        let v = rng.next_in_range(1, 1_000_000);
+                        // Odd keys are strings, which are allocated every time.
+                        let key = if k % 2 == 0 {
+                            Value::Integer(k)
+                        } else {
+                            String::from_slice(&ctx, std::format!("{k}")).into()
+                        };
+                        let remove = rng.next_in_range(0, 9) < if round > 25 { 8 } else { 3 };
+                        let (old, value) = if remove {
+                            (model.remove(&k), Value::Nil)
+                        } else {
+                            (model.insert(k, v), Value::Integer(v))
+                        };
+                        let replaced = table.set_raw(&ctx, key, value).unwrap();
+                        assert_eq!(replaced.to_integer(), old);
+                        assert_eq!(table.get_raw(key).to_integer(), model.get(&k).copied());
+                    }
+
+                    let mut entries: Vec<(Integer, Integer)> = table
+                        .iter()
+                        .map(|(k, v)| (k.to_integer().unwrap(), v.to_integer().unwrap()))
+                        .collect();
+                    entries.sort();
+                    let mut expected: Vec<_> = model.iter().map(|(k, v)| (*k, *v)).collect();
+                    expected.sort();
+                    assert_eq!(entries, expected);
+
+                    let length = table.length();
+                    let has = |i: Integer| !table.get_raw(Value::Integer(i)).is_nil();
+                    assert!((length == 0 || has(length)) && !has(length + 1));
+                });
+                if round % 4 == 0 {
+                    lua.gc_collect();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn remove_while_iterating() {
+        let mut lua = Lua::empty();
+        lua.enter(|ctx| {
+            let table = Table::new(&ctx);
+            for i in 0..100 {
+                let key = String::from_slice(&ctx, std::format!("key {i}"));
+                table.set_raw(&ctx, key.into(), Value::Integer(i)).unwrap();
+                table.set_raw(&ctx, Value::Integer(i), key.into()).unwrap();
+            }
+            let mut count = 0;
+            for (k, _) in table.iter() {
+                table.set_raw(&ctx, k, Value::Nil).unwrap();
+                count += 1;
+            }
+            assert_eq!(count, 200);
+            assert!(table.iter().next().is_none());
+        });
+    }
 }

@@ -1,8 +1,13 @@
+use alloc::rc::Rc;
+use core::cell::RefCell;
+
 use gc_arena::Mutation;
 
 use crate::{
-    async_sequence, meta_ops, Callback, CallbackReturn, Context, FromMultiValue, IntoMultiValue,
-    IntoValue, SequenceReturn, Table, Value,
+    async_sequence, meta_ops,
+    num::{self, Rng, Unsigned},
+    Callback, CallbackReturn, Context, FromMultiValue, Integer, IntoMultiValue, IntoValue, Number,
+    SequenceReturn, Table, Value,
 };
 
 fn callback<'gc, F, A, R>(name: &'static str, mc: &Mutation<'gc>, f: F) -> Callback<'gc>
@@ -16,7 +21,9 @@ where
             stack.replace(ctx, res);
             Ok(CallbackReturn::Return)
         } else {
-            Err(format!("Bad argument to {name}").into_value(ctx).into())
+            Err(alloc::format!("Bad argument to {name}")
+                .into_value(ctx)
+                .into())
         }
     })
 }
@@ -41,17 +48,17 @@ pub fn load_baseline<'gc>(ctx: Context<'gc>, math: Table<'gc>) {
         "abs",
         callback("abs", &ctx, |_, v: Value| {
             if let Value::Integer(i) = v {
-                Some(Value::Integer(i.abs()))
+                Some(Value::Integer(i.wrapping_abs()))
             } else {
                 Some(Value::Number(v.to_number()?.abs()))
             }
         }),
     );
 
-    math.set_field(ctx, "huge", Value::Number(f64::INFINITY));
-    math.set_field(ctx, "maxinteger", Value::Integer(i64::MAX));
-    math.set_field(ctx, "mininteger", Value::Integer(i64::MIN));
-    math.set_field(ctx, "pi", Value::Number(core::f64::consts::PI));
+    math.set_field(ctx, "huge", Value::Number(Number::INFINITY));
+    math.set_field(ctx, "maxinteger", Value::Integer(Integer::MAX));
+    math.set_field(ctx, "mininteger", Value::Integer(Integer::MIN));
+    math.set_field(ctx, "pi", Value::Number(core::f32::consts::PI));
 
     math.set_field(
         ctx,
@@ -82,8 +89,8 @@ pub fn load_cmp<'gc>(ctx: Context<'gc>, math: Table<'gc>) {
     math.set_field(
         ctx,
         "ult",
-        callback("ult", &ctx, |_, (a, b): (i64, i64)| {
-            Some(Value::Boolean((a as u64) < (b as u64)))
+        callback("ult", &ctx, |_, (a, b): (Integer, Integer)| {
+            Some(Value::Boolean((a as Unsigned) < (b as Unsigned)))
         }),
     );
 
@@ -186,170 +193,186 @@ pub fn load_cmp<'gc>(ctx: Context<'gc>, math: Table<'gc>) {
     );
 }
 
-pub fn load_float<'gc>(ctx: Context<'gc>, math: Table<'gc>) {
-    fn to_int(v: Value) -> Value {
-        if let Some(i) = v.to_integer() {
-            Value::Integer(i)
-        } else {
-            v
-        }
+/// Convert a number without a fractional part to an integer if it fits, otherwise to a float.
+fn to_int<'gc>(n: Number) -> Value<'gc> {
+    match num::number_to_integer(n) {
+        Some(i) => Value::Integer(i),
+        None => Value::Number(n),
     }
+}
+
+/// Apply a rounding function to a value. Integers are always returned as they are, as they may not
+/// be exactly representable by a float.
+fn round<'gc>(v: Value<'gc>, f: fn(Number) -> Number) -> Option<Value<'gc>> {
+    Some(match v {
+        Value::Integer(i) => Value::Integer(i),
+        v => to_int(f(v.to_number()?)),
+    })
+}
+
+fn load_functions<'gc>(
+    ctx: Context<'gc>,
+    math: Table<'gc>,
+    functions: &[(&'static str, fn(Number) -> Number)],
+) {
+    for &(name, f) in functions {
+        math.set_field(
+            ctx,
+            name,
+            callback(name, &ctx, move |_, v: Number| Some(f(v))),
+        );
+    }
+}
+
+pub fn load_float<'gc>(ctx: Context<'gc>, math: Table<'gc>) {
+    load_functions(
+        ctx,
+        math,
+        &[
+            ("deg", Number::to_degrees),
+            ("rad", Number::to_radians),
+            ("exp", num::exp),
+            ("sqrt", num::sqrt),
+        ],
+    );
 
     math.set_field(
         ctx,
         "ceil",
-        callback("ceil", &ctx, |_, v: f64| Some(to_int(v.ceil().into()))),
+        callback("ceil", &ctx, |_, v: Value| round(v, num::ceil)),
     );
 
     math.set_field(
         ctx,
         "floor",
-        callback("floor", &ctx, |_, v: f64| Some(to_int(v.floor().into()))),
-    );
-
-    math.set_field(
-        ctx,
-        "deg",
-        callback("deg", &ctx, |_, v: f64| Some(v.to_degrees())),
-    );
-
-    math.set_field(
-        ctx,
-        "rad",
-        callback("rad", &ctx, |_, v: f64| Some(v.to_radians())),
-    );
-
-    math.set_field(
-        ctx,
-        "exp",
-        callback("exp", &ctx, |_, v: f64| Some(f64::exp(v))),
+        callback("floor", &ctx, |_, v: Value| round(v, num::floor)),
     );
 
     math.set_field(
         ctx,
         "log",
-        callback("log", &ctx, |_, (v, base): (f64, Option<f64>)| match base {
-            None => Some(v.ln()),
-            Some(base) => Some(v.log(base)),
-        }),
-    );
-
-    math.set_field(
-        ctx,
-        "sqrt",
-        callback("sqrt", &ctx, |_, v: f64| Some(v.sqrt())),
+        callback(
+            "log",
+            &ctx,
+            |_, (v, base): (Number, Option<Number>)| match base {
+                None => Some(num::ln(v)),
+                // These are more accurate than a division
+                Some(2.0) => Some(num::log2(v)),
+                Some(10.0) => Some(num::log10(v)),
+                Some(base) => Some(num::ln(v) / num::ln(base)),
+            },
+        ),
     );
 
     math.set_field(
         ctx,
         "fmod",
-        callback("fmod", &ctx, |_, (f, g): (f64, f64)| {
-            let result = (f % g).abs();
-            Some(if f < 0.0 { -result } else { result })
+        callback("fmod", &ctx, |_, (f, g): (Number, Number)| {
+            Some(num::fmod(f, g))
         }),
     );
 
     math.set_field(
         ctx,
         "modf",
-        callback("modf", &ctx, |_, f: f64| Some((f as i64, f % 1.0))),
+        callback("modf", &ctx, |_, f: Number| {
+            let int = num::trunc(f);
+            let fract = if f.is_infinite() { 0.0 } else { f - int };
+            Some((to_int(int), fract))
+        }),
     );
 }
 
 pub fn load_trig<'gc>(ctx: Context<'gc>, math: Table<'gc>) {
-    math.set_field(
+    load_functions(
         ctx,
-        "acos",
-        callback("acos", &ctx, |_, v: f64| Some(v.acos())),
-    );
-
-    math.set_field(
-        ctx,
-        "asin",
-        callback("asin", &ctx, |_, v: f64| Some(v.asin())),
+        math,
+        &[
+            ("acos", num::acos),
+            ("asin", num::asin),
+            ("cos", num::cos),
+            ("sin", num::sin),
+            ("tan", num::tan),
+        ],
     );
 
     math.set_field(
         ctx,
         "atan",
-        callback("atan", &ctx, |_, (a, b): (f64, Option<f64>)| {
-            Some(if let Some(b) = b {
-                a.atan2(b)
-            } else {
-                a.atan()
-            })
+        callback("atan", &ctx, |_, (a, b): (Number, Option<Number>)| {
+            Some(num::atan2(a, b.unwrap_or(1.0)))
         }),
     );
+}
 
-    math.set_field(ctx, "cos", callback("cos", &ctx, |_, v: f64| Some(v.cos())));
-
-    math.set_field(ctx, "sin", callback("sin", &ctx, |_, v: f64| Some(v.sin())));
-
-    math.set_field(ctx, "tan", callback("tan", &ctx, |_, v: f64| Some(v.tan())));
+/// Returns a random generator with an unpredictable seed, if there is any source for one.
+///
+/// On embedded systems there is no portable way to do this. The initial sequence will always be the
+/// same, unless `math.randomseed` is called with a seed coming (for example) from a hardware RNG.
+fn initial_rng() -> Rng {
+    #[cfg(feature = "std")]
+    {
+        use std::hash::{BuildHasher, Hasher, RandomState};
+        let seed = RandomState::new().build_hasher().finish();
+        Rng::from_seed(seed as u32, (seed >> 32) as u32)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        Rng::from_seed(0x9d2c_5680, 0xefc6_0000)
+    }
 }
 
 pub fn load_random<'gc>(ctx: Context<'gc>, math: Table<'gc>) {
-    use std::{cell::RefCell, rc::Rc};
+    let seeded_rng = Rc::new(RefCell::new(initial_rng()));
 
-    use rand::{rngs::SmallRng, Rng, SeedableRng};
-
-    let seeded_rng = Rc::new(RefCell::new(SmallRng::from_entropy()));
-
-    let random_rng = Rc::clone(&seeded_rng);
+    let rng = Rc::clone(&seeded_rng);
     math.set_field(
         ctx,
         "random",
         callback(
             "random",
             &ctx,
-            move |_, (a, b): (Option<i64>, Option<i64>)| -> Option<Value> {
-                let rng = &random_rng;
-                match (a, b) {
-                    (None, None) => Some(rng.borrow_mut().gen::<f64>().into()),
-                    (Some(0), None) => Some(rng.borrow_mut().gen::<i64>().into()),
-                    (Some(a), None) if a < 0 => None,
-                    (Some(a), None) => Some(rng.borrow_mut().gen_range(1..=a).into()),
-                    (Some(a), Some(b)) if a <= b => Some(rng.borrow_mut().gen_range(a..=b).into()),
-                    _ => None,
-                }
+            move |_, (a, b): (Option<Integer>, Option<Integer>)| -> Option<Value> {
+                let mut rng = rng.borrow_mut();
+                let (low, high) = match (a, b) {
+                    (None, None) => return Some(rng.next_number().into()),
+                    (Some(0), None) => return Some((rng.next_u32() as Integer).into()),
+                    (Some(high), None) => (1, high),
+                    (Some(low), Some(high)) => (low, high),
+                    (None, Some(_)) => return None,
+                };
+                (low <= high).then(|| rng.next_in_range(low, high).into())
             },
         ),
     );
 
-    let randomseed_rng = Rc::clone(&seeded_rng);
+    let rng = seeded_rng;
     math.set_field(
         ctx,
         "randomseed",
         callback(
             "randomseed",
             &ctx,
-            move |_, (u, l): (Option<u64>, Option<u64>)| {
-                let rng = &randomseed_rng;
-                match (u, l) {
+            move |_, (a, b): (Option<Value>, Option<Integer>)| {
+                // Floats are allowed as a seed, even if they can't be converted to an integer.
+                let seed = match a {
+                    None => None,
+                    Some(v) => Some(match v.to_integer() {
+                        Some(i) => i as u32,
+                        None => v.to_number()?.to_bits(),
+                    }),
+                };
+                let mut rng = rng.borrow_mut();
+                *rng = match (seed, b) {
+                    (Some(a), b) => Rng::from_seed(a, b.unwrap_or(0) as u32),
+                    (None, None) if cfg!(feature = "std") => initial_rng(),
                     (None, None) => {
-                        *rng.borrow_mut() = SmallRng::from_entropy();
-                        Some(())
+                        let (a, b) = (rng.next_u32(), rng.next_u32());
+                        Rng::from_seed(a, b)
                     }
-                    (Some(seed), None) | (Some(seed), Some(0)) => {
-                        *rng.borrow_mut() = SmallRng::seed_from_u64(seed);
-                        Some(())
-                    }
-                    (Some(high), Some(low)) => {
-                        let high_bytes = high.to_ne_bytes();
-                        let low_bytes = low.to_ne_bytes();
-                        let seed: [u8; 32] = core::array::from_fn(|idx| {
-                            let idx_mod_16 = idx % 16;
-                            if idx_mod_16 >= 8 {
-                                high_bytes[idx_mod_16 - 8]
-                            } else {
-                                low_bytes[idx_mod_16]
-                            }
-                        });
-                        *rng.borrow_mut() = SmallRng::from_seed(seed);
-                        Some(())
-                    }
-                    _ => None,
-                }
+                    (None, Some(_)) => return None,
+                };
+                Some(())
             },
         ),
     );

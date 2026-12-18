@@ -1,11 +1,18 @@
-use std::{error::Error as StdError, fmt, string::String as StdString, sync::Arc};
+use alloc::string::{String as StdString, ToString};
+use core::{error::Error as StdError, fmt};
 
-use gc_arena::{Collect, Gc, Rootable};
+// Some small microcontrollers (like the ESP32-C3) do not have atomic compare and swap.
+#[cfg(target_has_atomic = "ptr")]
+use alloc::sync::Arc;
+#[cfg(not(target_has_atomic = "ptr"))]
+use portable_atomic_util::Arc;
+
+use gc_arena::{metrics::MemoryError, Collect, Gc, Rootable};
 use thiserror::Error;
 
 use crate::{
-    Callback, CallbackReturn, Context, FromValue, Function, IntoValue, MetaMethod, Singleton,
-    Table, UserData, Value,
+    Callback, CallbackReturn, Context, FromValue, Function, Integer, IntoValue, MetaMethod, Number,
+    Singleton, Table, UserData, Value,
 };
 
 #[derive(Debug, Clone, Copy, Error)]
@@ -52,9 +59,9 @@ pub enum ExternLuaError {
     #[error("{0}")]
     Boolean(bool),
     #[error("{0}")]
-    Integer(i64),
+    Integer(Integer),
     #[error("{0}")]
-    Number(f64),
+    Number(Number),
     #[error("{0}")]
     String(StdString),
     #[error("<table {0:p}>")]
@@ -75,15 +82,15 @@ impl<'gc> From<LuaError<'gc>> for ExternLuaError {
             Value::Integer(i) => ExternLuaError::Integer(i),
             Value::Number(n) => ExternLuaError::Number(n),
             Value::String(s) => ExternLuaError::String(s.display_lossy().to_string()),
-            Value::Table(t) => ExternLuaError::Table(Gc::as_ptr(t.into_inner()) as *const ()),
+            Value::Table(t) => ExternLuaError::Table(Gc::id(t.into_inner())),
             Value::Function(Function::Callback(c)) => {
-                ExternLuaError::Function(Gc::as_ptr(c.into_inner()) as *const ())
+                ExternLuaError::Function(Gc::id(c.into_inner()))
             }
             Value::Function(Function::Closure(c)) => {
-                ExternLuaError::Function(Gc::as_ptr(c.into_inner()) as *const ())
+                ExternLuaError::Function(Gc::id(c.into_inner()))
             }
-            Value::Thread(t) => ExternLuaError::Thread(Gc::as_ptr(t.into_inner()) as *const ()),
-            Value::UserData(u) => ExternLuaError::UserData(Gc::as_ptr(u.into_inner()) as *const ()),
+            Value::Thread(t) => ExternLuaError::Thread(Gc::id(t.into_inner())),
+            Value::UserData(u) => ExternLuaError::UserData(Gc::id(u.into_inner())),
         }
     }
 }
@@ -120,6 +127,11 @@ impl RuntimeError {
 
     pub fn root_cause(&self) -> &(dyn StdError + 'static) {
         self.0.root_cause()
+    }
+
+    /// Returns true if this error was caused by not having enough memory.
+    pub fn is_out_of_memory(&self) -> bool {
+        self.0.chain().any(|err| err.is::<MemoryError>())
     }
 
     pub fn is<E>(&self) -> bool
@@ -188,6 +200,14 @@ impl<'gc, E: Into<anyhow::Error>> From<E> for Error<'gc> {
 }
 
 impl<'gc> Error<'gc> {
+    /// The value of out of memory errors that have been caught by Lua.
+    pub const OUT_OF_MEMORY: &'static str = "not enough memory";
+
+    /// Returns true if this is a Rust error caused by not having enough memory.
+    pub fn is_out_of_memory(&self) -> bool {
+        matches!(self, Error::Runtime(err) if err.is_out_of_memory())
+    }
+
     /// Turn a Lua [`Value`] into an `Error`.
     ///
     /// If the provided value is a [`UserData`] object which holds a [`RuntimeError`], then this
@@ -215,9 +235,15 @@ impl<'gc> Error<'gc> {
     /// For Rust errors, this will return a [`UserData`] value which holds a [`RuntimeError`]. The
     /// `UserData` object will also have a `__tostring` metamethod which prints the error properly
     /// when printed from Lua.
+    ///
+    /// The exception are errors caused by not having enough memory, which are always the string
+    /// [`Error::OUT_OF_MEMORY`]. This matches PUC-Rio Lua, and doesn't require any memory.
     pub fn to_value(&self, ctx: Context<'gc>) -> Value<'gc> {
         match self {
             Error::Lua(err) => err.0,
+            Error::Runtime(err) if err.is_out_of_memory() => {
+                Value::String(ctx.intern_static(Self::OUT_OF_MEMORY.as_bytes()))
+            }
             Error::Runtime(err) => {
                 #[derive(Copy, Clone, Collect)]
                 #[collect(no_drop)]

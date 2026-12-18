@@ -1,4 +1,5 @@
-use std::{cell::RefCell, marker::PhantomData, mem, rc::Rc};
+use alloc::rc::Rc;
+use core::{cell::RefCell, marker::PhantomData, mem};
 
 use thiserror::Error;
 
@@ -208,10 +209,24 @@ impl<'h, 'f, F: for<'a> Freeze<'a>> ScopeGuard for FreezeGuard<'h, 'f, F> {
             //
             // This is impossible to trigger safely without calling the private `set` / `unset`
             // methods manually.
-            eprintln!("freeze lock held during `FreezeGuard::unset`, aborting!");
-            std::process::abort()
+            abort("freeze lock held during `FreezeGuard::unset`, aborting!")
         }
     }
+}
+
+/// There is no `abort` in `core`, but panicking while already unwinding from another panic always
+/// aborts (and without unwinding the first one is enough).
+fn abort(message: &str) -> ! {
+    struct Bomb;
+
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            panic!("aborting");
+        }
+    }
+
+    let _bomb = Bomb;
+    panic!("{message}");
 }
 
 #[allow(private_bounds)]

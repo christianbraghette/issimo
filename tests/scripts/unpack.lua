@@ -102,8 +102,8 @@ do
 end
 
 do
-    local first = (1 << 63)     -- i64::MIN
-    local last  = (1 << 63) - 1 -- i64::MAX
+    local first = (1 << 31)     -- i32::MIN
+    local last  = (1 << 31) - 1 -- i32::MAX
     -- computing length with `end - start + 1` will overflow
 
     -- check all cases for getting the length:
@@ -117,7 +117,7 @@ do
 
     ok, status = pcall(function()
         local val = setmetatable({ 1, 2, 3, 4 }, {
-            __len = function() return (1 << 63) - 1 end
+            __len = function() return (1 << 31) - 1 end
         })
         local _ = count_args(table.unpack(val, first))
     end)

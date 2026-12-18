@@ -1,18 +1,18 @@
-use std::mem;
-use std::pin::Pin;
+use core::mem;
+use core::pin::Pin;
 
 use anyhow::Context as _;
-use gc_arena::Collect;
+use gc_arena::{metrics::MemoryError, Collect, Mutation};
 
 use crate::{
     async_callback::{AsyncSequence, Locals},
     async_sequence,
     fuel::count_fuel,
-    meta_ops::{self, concat_separated, ConcatMetaResult, MetaResult},
+    meta_ops::{self, concat_separated, ConcatMetaResult, MetaOperatorError, MetaResult},
     table::RawTable,
-    BoxSequence, Callback, CallbackReturn, Closure, Context, Error, Execution, Function, IntoValue,
-    MetaMethod, Sequence, SequencePoll, SequenceReturn, Stack, StashedError, StashedFunction,
-    StashedTable, StashedValue, Table, Value,
+    BoxSequence, Callback, CallbackReturn, Closure, Context, Error, Execution, Function, Integer,
+    IntoValue, MetaMethod, Sequence, SequencePoll, SequenceReturn, Stack, StashedError,
+    StashedFunction, StashedTable, StashedValue, Table, Value,
 };
 
 pub fn load_table<'gc>(ctx: Context<'gc>) {
@@ -33,7 +33,7 @@ pub fn load_table<'gc>(ctx: Context<'gc>) {
     );
 
     let unpack: Function<'gc> = Callback::from_fn(&ctx, |ctx, _, mut stack| {
-        let (table, start_arg, end_arg): (Value<'gc>, Option<i64>, Option<i64>) =
+        let (table, start_arg, end_arg): (Value<'gc>, Option<Integer>, Option<Integer>) =
             stack.consume(ctx)?;
 
         let start = start_arg.unwrap_or(1);
@@ -70,7 +70,11 @@ pub fn load_table<'gc>(ctx: Context<'gc>) {
 
             let then_impl = Callback::from_fn_with(&ctx, sep, |sep, ctx, _, mut stack| {
                 let values = &stack[..];
-                match concat_separated(ctx, values, *sep)? {
+                let result = match concat_separated(ctx, values, *sep) {
+                    Err(MetaOperatorError::OutOfMemory(_)) => return Ok(CallbackReturn::Retry),
+                    result => result?,
+                };
+                match result {
                     ConcatMetaResult::Value(v) => {
                         stack.replace(ctx, v);
                         Ok(CallbackReturn::Return)
@@ -141,7 +145,7 @@ fn prep_metaop_call<'gc, const N: usize>(
 async fn index_helper(
     seq: &mut AsyncSequence,
     table: &StashedTable,
-    key: i64,
+    key: Integer,
     bottom: usize,
 ) -> Result<(), StashedError> {
     let call = seq.try_enter(|ctx, locals, _, stack| {
@@ -161,7 +165,7 @@ async fn index_helper(
 async fn index_set_helper(
     seq: &mut AsyncSequence,
     table: &StashedTable,
-    key: i64,
+    key: Integer,
     value: StashedValue,
     bottom: usize,
 ) -> Result<(), StashedError> {
@@ -195,7 +199,7 @@ fn table_remove_impl<'gc>(
     mut exec: Execution<'gc, '_>,
     mut stack: Stack<'gc, '_>,
 ) -> Result<CallbackReturn<'gc>, Error<'gc>> {
-    let (table, index): (Table, Option<i64>) = stack.consume(ctx)?;
+    let (table, index): (Table, Option<Integer>) = stack.consume(ctx)?;
     let length;
 
     let metatable = table.metatable();
@@ -213,7 +217,7 @@ fn table_remove_impl<'gc>(
         match array_remove_shift(&mut inner.raw_table, index) {
             (RawArrayOpResult::Success(val), len) => {
                 // Consume fuel after the operation to avoid computing length twice
-                let start_idx = index.unwrap_or(len as i64).try_into().unwrap_or(0);
+                let start_idx = index.unwrap_or(len as Integer).try_into().unwrap_or(0);
                 let shifted_items = len.saturating_sub(start_idx);
                 exec.fuel()
                     .consume(count_fuel(FUEL_PER_SHIFTED_ITEM, shifted_items));
@@ -239,7 +243,7 @@ fn table_remove_impl<'gc>(
         let table = locals.stash(&ctx, table);
         async move {
             let length = if let Some(len) = length {
-                len as i64
+                len as Integer
             } else {
                 let call = seq.try_enter(|ctx, locals, _, stack| {
                     let table = locals.fetch(&table);
@@ -252,7 +256,7 @@ fn table_remove_impl<'gc>(
                 }
                 let len = seq.try_enter(|ctx, _, _, mut stack| {
                     Ok(stack
-                        .consume::<i64>(ctx)
+                        .consume::<Integer>(ctx)
                         .context("__len returned invalid length")?)
                 })?;
                 len
@@ -310,7 +314,7 @@ fn table_insert_impl<'gc>(
     mut stack: Stack<'gc, '_>,
 ) -> Result<CallbackReturn<'gc>, Error<'gc>> {
     let table: Table;
-    let index: Option<i64>;
+    let index: Option<Integer>;
     let value: Value;
     match stack.len() {
         0..=1 => return Err("Missing arguments to insert".into_value(ctx).into()),
@@ -319,7 +323,7 @@ fn table_insert_impl<'gc>(
             index = None;
         }
         _ => {
-            let i: i64;
+            let i: Integer;
             // Index must not be nil
             (table, i, value) = stack.consume(ctx)?;
             index = Some(i);
@@ -338,16 +342,25 @@ fn table_insert_impl<'gc>(
 
     if !use_fallback {
         // Try the fast path
-        match array_insert_shift(
+        let result = array_insert_shift(
+            &ctx,
             &mut table.into_inner().borrow_mut(&ctx).raw_table,
             index,
             value,
-        ) {
+        );
+        let Ok(result) = result else {
+            match index {
+                Some(i) => stack.replace(ctx, (table, i, value)),
+                None => stack.replace(ctx, (table, value)),
+            }
+            return Ok(CallbackReturn::Retry);
+        };
+        match result {
             (RawArrayOpResult::Success(_), len) => {
                 // Consume fuel after the operation to avoid computing length twice
                 let shifted_items = len.saturating_sub(
                     index
-                        .unwrap_or(len.saturating_add(1) as i64)
+                        .unwrap_or(len.saturating_add(1) as Integer)
                         .saturating_sub(1)
                         .try_into()
                         .unwrap_or(0),
@@ -376,7 +389,7 @@ fn table_insert_impl<'gc>(
         let value = locals.stash(&ctx, value);
         async move {
             let length = if let Some(len) = length {
-                len as i64
+                len as Integer
             } else {
                 let call = seq.try_enter(|ctx, locals, _, stack| {
                     let table = locals.fetch(&table);
@@ -389,7 +402,7 @@ fn table_insert_impl<'gc>(
                 }
                 let len = seq.try_enter(|ctx, _, _, mut stack| {
                     Ok(stack
-                        .consume::<i64>(ctx)
+                        .consume::<Integer>(ctx)
                         .context("__len returned invalid length")?)
                 })?;
                 len
@@ -479,7 +492,7 @@ impl<'gc> Sequence<'gc> for Pack<'gc> {
             };
 
             if let Some(call) =
-                meta_ops::new_index(ctx, table, "n".into_value(ctx), (length as i64).into())?
+                meta_ops::new_index(ctx, table, "n".into_value(ctx), (length as Integer).into())?
             {
                 stack.extend(call.args);
                 return Ok(SequencePoll::Call {
@@ -513,7 +526,7 @@ impl<'gc> Sequence<'gc> for Pack<'gc> {
                 let batch_size = available_elems
                     .max(PACK_MIN_BATCH_SIZE)
                     .min(remaining_elems);
-                stack.reserve(batch_size);
+
                 *batch_end = *index + batch_size;
 
                 fuel.consume((batch_size / PACK_ELEMS_PER_FUEL) as i32);
@@ -521,7 +534,7 @@ impl<'gc> Sequence<'gc> for Pack<'gc> {
 
             while *index < *batch_end {
                 if let Some(call) =
-                    meta_ops::new_index(ctx, table, (*index as i64 + 1).into(), stack[*index])?
+                    meta_ops::new_index(ctx, table, (*index as Integer + 1).into(), stack[*index])?
                 {
                     stack.extend(call.args);
                     return Ok(SequencePoll::Call {
@@ -546,12 +559,17 @@ impl<'gc> Sequence<'gc> for Pack<'gc> {
     }
 }
 
+/// The maximum number of values that can be unpacked, equal to the maximum stack size of PUC-Rio Lua.
+/// With 32-bit integers any larger length would otherwise be a valid `usize`, and exhaust all memory.
+const UNPACK_MAX_LENGTH: usize = 1_000_000;
+
 // Try to compute the length of a range for unpack, accounting for potential overflow.
-fn try_compute_length(start: i64, end: i64) -> Option<usize> {
+fn try_compute_length(start: Integer, end: Integer) -> Option<usize> {
     assert!(start <= end);
     end.checked_sub(start)
         .and_then(|l| l.checked_add(1))
         .and_then(|l| usize::try_from(l).ok())
+        .filter(|&l| l <= UNPACK_MAX_LENGTH)
 }
 
 const UNPACK_ELEMS_PER_FUEL: usize = 8;
@@ -561,15 +579,15 @@ const UNPACK_MIN_BATCH_SIZE: usize = 4096;
 #[collect(no_drop)]
 enum Unpack<'gc> {
     FindLength {
-        start: i64,
+        start: Integer,
         table: Value<'gc>,
     },
     LengthFound {
-        start: i64,
+        start: Integer,
         table: Value<'gc>,
     },
     MainLoop {
-        start: i64,
+        start: Integer,
         table: Value<'gc>,
         length: usize,
         index: usize,
@@ -603,7 +621,7 @@ impl<'gc> Sequence<'gc> for Unpack<'gc> {
         }
 
         if let Unpack::LengthFound { start, table } = *self {
-            let end: i64 = stack.consume(ctx)?;
+            let end: Integer = stack.consume(ctx)?;
             if start > end {
                 return Ok(SequencePoll::Return);
             }
@@ -652,14 +670,20 @@ impl<'gc> Sequence<'gc> for Unpack<'gc> {
                 let batch_size = available_elems
                     .max(UNPACK_MIN_BATCH_SIZE)
                     .min(remaining_elems);
-                stack.reserve(batch_size);
+                if let Err(err) = stack.try_reserve(batch_size) {
+                    if ctx.should_retry_allocation() {
+                        fuel.interrupt();
+                        return Ok(SequencePoll::Pending);
+                    }
+                    return Err(err.into());
+                }
                 *batch_end = *index + batch_size;
 
                 fuel.consume((batch_size / UNPACK_ELEMS_PER_FUEL) as i32);
             }
 
             while *index < *batch_end {
-                match meta_ops::index(ctx, table, (start + *index as i64).into())? {
+                match meta_ops::index(ctx, table, (start + *index as Integer).into())? {
                     MetaResult::Value(v) => {
                         stack.push_back(v);
                     }
@@ -703,18 +727,18 @@ enum RawArrayOpResult<T> {
 // Additionally, always returns the computed length of the array from before the operation.
 fn array_remove_shift<'gc>(
     table: &mut RawTable<'gc>,
-    key: Option<i64>,
+    key: Option<Integer>,
 ) -> (RawArrayOpResult<Value<'gc>>, usize) {
     fn inner<'gc>(
         table: &mut RawTable<'gc>,
         length: usize,
-        key: Option<i64>,
+        key: Option<Integer>,
     ) -> RawArrayOpResult<Value<'gc>> {
         let index;
         if let Some(k) = key {
-            if k == 0 && length == 0 || k == length as i64 + 1 {
+            if k == 0 && length == 0 || k == length as Integer + 1 {
                 return RawArrayOpResult::Success(Value::Nil);
-            } else if k >= 1 && k <= length as i64 {
+            } else if k >= 1 && k <= length as Integer {
                 index = (k - 1) as usize;
             } else {
                 return RawArrayOpResult::Failed;
@@ -752,22 +776,24 @@ fn array_remove_shift<'gc>(
 //
 // Additionally, always returns the computed length of the array from before the operation.
 fn array_insert_shift<'gc>(
+    mc: &Mutation<'gc>,
     table: &mut RawTable<'gc>,
-    key: Option<i64>,
+    key: Option<Integer>,
     value: Value<'gc>,
-) -> (RawArrayOpResult<()>, usize) {
+) -> Result<(RawArrayOpResult<()>, usize), MemoryError> {
     fn inner<'gc>(
+        mc: &Mutation<'gc>,
         table: &mut RawTable<'gc>,
         length: usize,
-        key: Option<i64>,
+        key: Option<Integer>,
         value: Value<'gc>,
-    ) -> RawArrayOpResult<()> {
+    ) -> Result<RawArrayOpResult<()>, MemoryError> {
         let index;
         if let Some(k) = key {
-            if k >= 1 && k <= length as i64 + 1 {
+            if k >= 1 && k <= length as Integer + 1 {
                 index = (k - 1) as usize;
             } else {
-                return RawArrayOpResult::Failed;
+                return Ok(RawArrayOpResult::Failed);
             }
         } else {
             index = length;
@@ -775,14 +801,14 @@ fn array_insert_shift<'gc>(
 
         let array_len = table.array().len();
         if length > array_len {
-            return RawArrayOpResult::Possible;
+            return Ok(RawArrayOpResult::Possible);
         }
 
         assert!(index <= length);
 
         if length == array_len {
             // If the array is full, grow it.
-            table.grow_array(1);
+            table.grow_array(mc, 1)?;
         }
 
         let array = table.array_mut();
@@ -792,9 +818,9 @@ fn array_insert_shift<'gc>(
         // we replace it with the value to insert.
         array[index..=length].rotate_right(1);
         array[index] = value;
-        RawArrayOpResult::Success(())
+        Ok(RawArrayOpResult::Success(()))
     }
 
     let length = table.length() as usize;
-    (inner(table, length, key, value), length)
+    Ok((inner(mc, table, length, key, value)?, length))
 }

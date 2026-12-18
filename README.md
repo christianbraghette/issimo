@@ -24,6 +24,44 @@ Project Goals, in roughly descending priority:
 You read more about the design of `piccolo` (and try it out a live REPL!) in
 [this blog post](https://kyju.org/blog/piccolo-a-stackless-lua-interpreter/).
 
+## 32-bit, embedded version
+
+This version is made for microcontrollers (mainly the ESP32) and other systems with little memory:
+
+  * It is `no_std`, and only requires `alloc`. Disable the default `std` feature:
+    `piccolo = { default-features = false, .. }`.
+  * Integers are `i32` and floats are `f32`, like PUC-Rio Lua built with `LUA_32BITS`. On 32-bit
+    systems a `Value` is 8 bytes. Rust integers that don't fit are converted to a float, and floats
+    only represent integers exactly up to 2^24.
+  * The garbage collector ([`gc-arena`](gc-arena), modified) is *compacting*. `Gc` pointers point
+    to a small handle that never moves, so objects can be moved during the normal incremental sweep.
+    Empty chunks of memory are given back to the global allocator.
+  * Tables, strings, closures, and bytecode are all stored in the compacting heap.
+
+Things to know when using it on a microcontroller:
+
+  * When there is not enough memory, the current operation is repeated after a full garbage collection.
+    If that does not help it raises the error `"not enough memory"`, which can be caught by `pcall`.
+    Use `Lua::set_memory_limit` to do this before taking all of the memory from the rest of the
+    firmware, and leave at least 8KB available beyond the limit.
+  * Rust code can still run out of memory, if it uses methods that can't return an error. Callbacks
+    should use `Context::try_build_string`, `Stack::try_reserve`, and `Table::set` for large amounts
+    of data, and can return `CallbackReturn::Retry` to be called again after collecting garbage.
+  * Compiling needs a lot of memory for a short time: 168 bytes per token of source code have to be
+    available. Load large scripts first, with `Lua::load`, and in separate parts.
+  * Compiling also uses the native stack, on an ESP32 about 4KB and up to 720 bytes for each level of
+    nesting in the source code. `Lua::set_max_nesting` sets the maximum, scripts beyond it fail to load
+    with an error. The default is 64 levels, which needs at most 50KB. Every block, statement,
+    expression, and list of arguments is a level, and so is every operator in a chain like `a + b + c`.
+    Running scripts does not use more of the native stack for nested calls.
+  * Objects larger than 1KB, thread stacks, and the handles (8 bytes per object) are not compacted.
+  * `Lua::set_gc_pacing` can be used to trade CPU time for a lower memory usage.
+  * `print` has to be provided with `Lua::load_print`, and `math.random` always has the same initial
+    seed. Call `math.randomseed` with a value from a hardware RNG.
+  * String hashes are not randomized, so untrusted scripts can create tables with many collisions.
+  * Chips without atomic compare and swap (like the ESP32-C3) use `portable-atomic`, so the firmware
+    must enable one of its `critical-section` or `unsafe-assume-single-core` features.
+
 ## API Instability
 
 Expect *frequent* pre-1.0 API breakage, this crate is still very experimental.
@@ -39,8 +77,7 @@ abstractions which *leak* unsafety, it should always be possible to interact
 with even low level details of `piccolo` without using `unsafe`.
 
 The current primary sources of unsafety:
-  * The particularly weird requirements of Lua tables require using hashbrown's
-    low level RawTable API.
+  * The garbage collector, and strings with their contents stored inline.
   * Userdata requires unsafety to allow for downcasting non-'static userdata
     with a safe interface.
   * The implementation of async `Sequence`s require unsafety to "tunnel" the

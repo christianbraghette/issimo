@@ -1,11 +1,7 @@
-use std::{any::TypeId, hash::BuildHasherDefault};
+use alloc::collections::btree_map::{self, BTreeMap};
+use core::any::TypeId;
 
-use ahash::AHasher;
-use gc_arena::{
-    allocator_api::MetricsAlloc, arena::Root, lock::RefLock, Collect, DynamicRootSet, Gc, Mutation,
-    Rootable,
-};
-use hashbrown::{hash_map, HashMap};
+use gc_arena::{arena::Root, lock::RefLock, Collect, DynamicRootSet, Gc, Mutation, Rootable};
 
 use crate::{
     any::Any,
@@ -34,18 +30,14 @@ impl<'gc, T: Default> Singleton<'gc> for T {
 #[collect(no_drop)]
 pub struct Registry<'gc> {
     roots: DynamicRootSet<'gc>,
-    singletons:
-        Gc<'gc, RefLock<HashMap<TypeId, Any<'gc>, BuildHasherDefault<AHasher>, MetricsAlloc<'gc>>>>,
+    singletons: Gc<'gc, RefLock<BTreeMap<TypeId, Any<'gc>>>>,
 }
 
 impl<'gc> Registry<'gc> {
     pub fn new(mc: &Mutation<'gc>) -> Self {
-        let singletons =
-            HashMap::with_hasher_in(BuildHasherDefault::default(), MetricsAlloc::new(mc));
-
         Self {
             roots: DynamicRootSet::new(mc),
-            singletons: Gc::new(mc, RefLock::new(singletons)),
+            singletons: Gc::new(mc, RefLock::default()),
         }
     }
 
@@ -60,8 +52,8 @@ impl<'gc> Registry<'gc> {
     {
         let mut singletons = self.singletons.borrow_mut(&ctx);
         match singletons.entry(TypeId::of::<S>()) {
-            hash_map::Entry::Occupied(occupied) => occupied.get().downcast::<S>().unwrap(),
-            hash_map::Entry::Vacant(vacant) => {
+            btree_map::Entry::Occupied(occupied) => occupied.get().downcast::<S>().unwrap(),
+            btree_map::Entry::Vacant(vacant) => {
                 let v = Root::<'gc, S>::create(ctx);
                 vacant
                     .insert(Any::new::<S>(&ctx, v))

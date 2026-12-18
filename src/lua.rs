@@ -1,19 +1,19 @@
-use std::ops;
+use core::{cell::Cell, ops};
 
 use gc_arena::{
     arena::{CollectionPhase, Root},
-    metrics::Metrics,
-    Arena, Collect, Mutation, Rootable,
+    metrics::{MemoryError, Metrics, Pacing},
+    Arena, Collect, Gc, Mutation, Rootable,
 };
 
 use crate::{
     finalizers::Finalizers,
     stash::{Fetchable, Stashable},
-    stdlib::{load_base, load_coroutine, load_io, load_math, load_string, load_table},
+    stdlib::{load_base, load_coroutine, load_math, load_string, load_table},
     string::InternedStringSet,
     thread::BadThreadMode,
-    Error, ExternError, FromMultiValue, FromValue, Fuel, IntoValue, Registry, RuntimeError,
-    Singleton, StashedExecutor, String, Table, TypeError, Value,
+    Closure, Error, ExternError, FromMultiValue, FromValue, Fuel, IntoValue, Registry,
+    RuntimeError, Singleton, StashedClosure, StashedExecutor, String, Table, TypeError, Value,
 };
 
 /// A value representing the main "execution context" of a Lua state.
@@ -111,6 +111,60 @@ impl<'gc> Context<'gc> {
         self.state.strings.intern(&self, s)
     }
 
+    /// Calls `ctx.interned_strings().build(&ctx, len, write)`.
+    pub fn build_string(self, len: usize, write: impl FnOnce(&mut [u8])) -> String<'gc> {
+        self.state.strings.build(&self, len, write)
+    }
+
+    /// Calls `ctx.interned_strings().try_build(&ctx, len, write)`.
+    pub fn try_build_string(
+        self,
+        len: usize,
+        write: impl FnOnce(&mut [u8]),
+    ) -> Result<String<'gc>, MemoryError> {
+        self.state.strings.try_build(&self, len, write)
+    }
+
+    /// Called when there is not enough memory for an operation that can be repeated.
+    ///
+    /// Returns false if this has to be reported as an error. If it returns true, then the operation
+    /// must be repeated after returning from the current call to `Lua::enter`, which will do a full
+    /// garbage collection.
+    pub(crate) fn should_retry_allocation(self) -> bool {
+        let metrics = self.metrics();
+        let retry = match self.state.memory_state.get() {
+            MemoryState::Normal => true,
+            MemoryState::Retrying => false,
+            // Everything that is still allocated after a collection is in use, so another one is only
+            // useful if there is a significant amount of new garbage.
+            MemoryState::Released => {
+                metrics.allocated_since_collection() > metrics.memory_usage() / 32 + 256
+            }
+        };
+        if retry {
+            metrics.out_of_memory();
+            self.state.memory_state.set(MemoryState::Retrying);
+        }
+        retry
+    }
+
+    /// Called whenever some progress has been made, after which any object may have become garbage.
+    pub(crate) fn progress(self) {
+        if self.state.memory_state.get() == MemoryState::Released {
+            self.state.memory_state.set(MemoryState::Normal);
+        }
+    }
+
+    /// Returns an error which can be raised without allocating any memory.
+    pub(crate) fn memory_error(self) -> Error<'gc> {
+        Error::Runtime((*self.state.memory_error).clone())
+    }
+
+    /// The value set by [`Lua::set_max_nesting`].
+    pub fn max_nesting(self) -> usize {
+        self.state.max_nesting.get()
+    }
+
     /// Calls `ctx.interned_strings().intern_static(&ctx, s)`.
     pub fn intern_static(self, s: &'static [u8]) -> String<'gc> {
         self.state.strings.intern_static(&self, s)
@@ -155,6 +209,7 @@ impl Lua {
     }
 
     /// Create a new `Lua` instance with all of the stdlib loaded.
+    #[cfg(feature = "std")]
     pub fn full() -> Self {
         let mut lua = Lua::core();
         lua.load_io();
@@ -180,9 +235,18 @@ impl Lua {
     }
 
     /// Load the parts of the stdlib that allow I/O.
+    #[cfg(feature = "std")]
     pub fn load_io(&mut self) {
         self.enter(|ctx| {
-            load_io(ctx);
+            crate::stdlib::load_io(ctx);
+        })
+    }
+
+    /// Load only the `print` function, which will call the provided function with everything that has
+    /// to be printed. On embedded systems, this will usually write to a serial port.
+    pub fn load_print(&mut self, write: impl Fn(&[u8]) + 'static) {
+        self.enter(|ctx| {
+            crate::stdlib::load_print(ctx, write);
         })
     }
 
@@ -195,14 +259,87 @@ impl Lua {
         self.gc_metrics().total_allocation()
     }
 
+    /// The memory that has been requested from the global allocator to store garbage collected objects,
+    /// including the free space inside of it.
+    ///
+    /// This does not include individually allocated large objects, or any memory that is owned by the
+    /// stacks of Lua threads.
+    pub fn reserved_memory(&self) -> usize {
+        self.arena.reserved_memory()
+    }
+
+    /// The memory requested from the global allocator by this Lua context, including free space in
+    /// the garbage collected heap.
+    pub fn memory_usage(&self) -> usize {
+        self.gc_metrics().memory_usage()
+    }
+
+    /// Set the maximum value of [`Lua::memory_usage`].
+    ///
+    /// When a script needs more memory than this, there is first a full garbage collection. If this
+    /// is not enough then it fails with the error `"not enough memory"`, which can be caught by
+    /// `pcall`. Without any limit, the same happens when the global allocator fails.
+    ///
+    /// This does not apply to small allocations, and to the ones done by Rust code with methods that
+    /// can't return an error. There should always be a few KB of memory available beyond the limit.
+    pub fn set_memory_limit(&mut self, limit: Option<usize>) {
+        self.gc_metrics().set_memory_limit(limit);
+    }
+
+    /// Set how deeply the source code of a script can be nested.
+    ///
+    /// Running Lua code does not use the native stack for nested calls, but compiling it does. To not
+    /// overflow the stack, scripts which are nested more than this can't be compiled. This is a normal
+    /// error, see [`ParseErrorKind::NestingLimit`](crate::compiler::ParseErrorKind::NestingLimit).
+    ///
+    /// Every block, statement, expression, table constructor, and list of arguments that contains some
+    /// part of the code counts as one level. The same applies to each operator, field access, or call in
+    /// an expression like `a + b + c` or `a.b.c`, so this also limits the length of those.
+    ///
+    /// On an ESP32, with optimizations, compiling requires about 4KB of stack space, and up to 720
+    /// additional bytes for each level. The default is 64, which needs at most 50KB. Use a lower value for
+    /// a task with a smaller stack.
+    pub fn set_max_nesting(&mut self, max_nesting: usize) {
+        self.arena
+            .mutate(|_, state| state.max_nesting.set(max_nesting));
+    }
+
+    /// Set the parameters used to decide when to collect garbage.
+    ///
+    /// Collecting more often uses more CPU time, but requires less memory.
+    pub fn set_gc_pacing(&mut self, pacing: Pacing) {
+        self.arena.metrics().set_pacing(pacing);
+    }
+
     /// Finish the current collection cycle completely, calls `gc_arena::Arena::collect_all()`.
     pub fn gc_collect(&mut self) {
+        self.finish_cycle(false);
+    }
+
+    /// Release as much memory as possible.
+    #[cold]
+    fn release_memory(&mut self) {
+        if self.arena.collection_phase() != CollectionPhase::Sleeping {
+            // This cycle will not free anything that was still in use when it started.
+            self.finish_cycle(false);
+        }
+        self.finish_cycle(true);
+        self.arena.metrics().take_memory_pressure();
+        self.arena
+            .mutate(|_, state| state.memory_state.set(MemoryState::Released));
+    }
+
+    fn finish_cycle(&mut self, shrink_threads: bool) {
         if self.arena.collection_phase() != CollectionPhase::Sweeping {
             self.arena.mark_all().unwrap().finalize(|fc, root| {
                 root.finalizers.prepare(fc);
             });
             self.arena.mark_all().unwrap().finalize(|fc, root| {
                 root.finalizers.finalize(fc);
+                root.strings.finalize(fc);
+                if shrink_threads {
+                    root.finalizers.shrink_threads(fc);
+                }
             });
         }
 
@@ -229,9 +366,22 @@ impl Lua {
     where
         F: for<'gc> FnOnce(Context<'gc>) -> T,
     {
-        const COLLECTOR_GRANULARITY: f64 = 1024.0;
+        const COLLECTOR_GRANULARITY: usize = 256 * core::mem::size_of::<usize>() / 2;
 
         let r = self.arena.mutate(move |mc, state| f(state.ctx(mc)));
+
+        let metrics = self.arena.metrics();
+        // As the limit gets closer, allow for less and less garbage. Not everything is able to wait for
+        // a collection when there is no more memory.
+        let is_near_limit = metrics.memory_limit().is_some_and(|limit| {
+            metrics.memory_usage() > limit - limit / 4
+                && metrics.allocated_since_collection() > limit / 16
+        });
+        if metrics.take_memory_pressure() || is_near_limit {
+            self.release_memory();
+            return r;
+        }
+
         if self.arena.metrics().allocation_debt() > COLLECTOR_GRANULARITY {
             if self.arena.collection_phase() == CollectionPhase::Sweeping {
                 self.arena.collect_debt();
@@ -242,6 +392,7 @@ impl Lua {
                     });
                     self.arena.mark_all().unwrap().finalize(|fc, root| {
                         root.finalizers.finalize(fc);
+                        root.strings.finalize(fc);
                     });
                     // Immediately transition to `CollectionPhase::Sweeping`.
                     self.arena.mark_all().unwrap().start_sweeping();
@@ -260,12 +411,40 @@ impl Lua {
         self.enter(move |ctx| f(ctx).map_err(Error::into_extern))
     }
 
+    /// Compile a script into a closure that uses the global environment.
+    ///
+    /// This is equivalent to [`Closure::load`], except that if there is not enough memory to compile the
+    /// script then it tries again after collecting all garbage.
+    pub fn load(
+        &mut self,
+        name: Option<&str>,
+        source: &[u8],
+    ) -> Result<StashedClosure, ExternError> {
+        let mut load = || {
+            self.try_enter(|ctx| {
+                let closure = Closure::load(ctx, name, source)?;
+                Ok(ctx.stash(closure))
+            })
+        };
+        match load() {
+            // `Lua::enter` has already collected garbage because of this error.
+            Err(ExternError::Runtime(err)) if err.is_out_of_memory() => load(),
+            result => result,
+        }
+    }
+
     /// Run the given executor to completion.
     ///
     /// This will periodically exit the arena in order to collect garbage concurrently with running
     /// Lua code.
     pub fn finish(&mut self, executor: &StashedExecutor) -> Result<(), BadThreadMode> {
-        const FUEL_PER_GC: i32 = 4096;
+        // Garbage can't be collected while running, so on systems with little memory we should not
+        // do this for too long.
+        const FUEL_PER_GC: i32 = if cfg!(target_pointer_width = "64") {
+            4096
+        } else {
+            1024
+        };
 
         loop {
             let mut fuel = Fuel::with(FUEL_PER_GC);
@@ -291,6 +470,17 @@ impl Lua {
     }
 }
 
+const DEFAULT_MAX_NESTING: usize = 64;
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum MemoryState {
+    Normal,
+    /// An operation is going to be repeated after collecting garbage.
+    Retrying,
+    /// All garbage has just been collected, and nothing else has been done yet.
+    Released,
+}
+
 #[derive(Copy, Clone, Collect)]
 #[collect(no_drop)]
 struct State<'gc> {
@@ -298,15 +488,24 @@ struct State<'gc> {
     registry: Registry<'gc>,
     strings: InternedStringSet<'gc>,
     finalizers: Finalizers<'gc>,
+    memory_state: Gc<'gc, Cell<MemoryState>>,
+    memory_error: Gc<'gc, RuntimeError>,
+    max_nesting: Gc<'gc, Cell<usize>>,
 }
 
 impl<'gc> State<'gc> {
     fn new(mc: &Mutation<'gc>) -> State<'gc> {
+        let strings = InternedStringSet::new(mc);
+        // This has to be available even if there is no more memory.
+        strings.intern_static(mc, Error::OUT_OF_MEMORY.as_bytes());
         Self {
             globals: Table::new(mc),
             registry: Registry::new(mc),
-            strings: InternedStringSet::new(mc),
+            strings,
             finalizers: Finalizers::new(mc),
+            memory_state: Gc::new_static(mc, Cell::new(MemoryState::Normal)),
+            memory_error: Gc::new(mc, RuntimeError::new(mc.metrics().out_of_memory())),
+            max_nesting: Gc::new_static(mc, Cell::new(DEFAULT_MAX_NESTING)),
         }
     }
 

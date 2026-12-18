@@ -1,4 +1,4 @@
-use std::hash::{Hash, Hasher};
+use core::hash::{Hash, Hasher};
 
 use allocator_api2::vec;
 use gc_arena::{allocator_api::MetricsAlloc, lock::RefLock, Collect, Gc, Mutation};
@@ -78,7 +78,7 @@ impl<'gc> Eq for Executor<'gc> {}
 
 impl<'gc> Hash for Executor<'gc> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        Gc::as_ptr(self.0).hash(state)
+        Gc::id(self.0).hash(state)
     }
 }
 
@@ -88,6 +88,9 @@ impl<'gc> Executor<'gc> {
     const FUEL_PER_CALLBACK: i32 = 8;
     const FUEL_PER_SEQ_STEP: i32 = 4;
     const FUEL_PER_STEP: i32 = 4;
+
+    /// Memory that must be available for callbacks, as not everything can return an error.
+    const MEMORY_HEADROOM: usize = 128 * core::mem::size_of::<usize>();
 
     /// Creates a new `Executor` with a stopped main thread.
     pub fn new(ctx: Context<'gc>) -> Self {
@@ -232,8 +235,13 @@ impl<'gc> Executor<'gc> {
                 match res_state.take_result() {
                     Ok(vals) => {
                         let bottom = top_state.stack.len();
-                        top_state.stack.extend(vals);
-                        top_state.return_to(bottom);
+                        match top_state.reserve_stack(vals.size_hint().0) {
+                            Ok(()) => {
+                                top_state.stack.extend(vals);
+                                top_state.return_to(bottom);
+                            }
+                            Err(_) => top_state.frames.push(Frame::Error(ctx.memory_error())),
+                        }
                     }
                     Err(err) => {
                         top_state.frames.push(Frame::Error(err.into()));
@@ -251,7 +259,11 @@ impl<'gc> Executor<'gc> {
                     bottom: usize,
                 ) {
                     if let Some(to_thread) = to_thread {
-                        if let Err(err) =
+                        let count = top_state.stack.len() - bottom;
+                        if to_thread.reserve_resume(&ctx, count).is_err() {
+                            top_state.stack.truncate(bottom);
+                            top_state.frames.push(Frame::Error(ctx.memory_error()));
+                        } else if let Err(err) =
                             to_thread.resume(ctx, Variadic(top_state.stack.drain(bottom..)))
                         {
                             top_state.frames.push(Frame::Error(err.into()));
@@ -273,7 +285,12 @@ impl<'gc> Executor<'gc> {
                     thread: Thread<'gc>,
                     bottom: usize,
                 ) {
-                    if let Err(err) = thread.resume(ctx, Variadic(top_state.stack.drain(bottom..)))
+                    let count = top_state.stack.len() - bottom;
+                    if thread.reserve_resume(&ctx, count).is_err() {
+                        top_state.stack.truncate(bottom);
+                        top_state.frames.push(Frame::Error(ctx.memory_error()));
+                    } else if let Err(err) =
+                        thread.resume(ctx, Variadic(top_state.stack.drain(bottom..)))
                     {
                         top_state.frames.push(Frame::Error(err.into()));
                     } else {
@@ -287,214 +304,297 @@ impl<'gc> Executor<'gc> {
                     }
                 }
 
-                match top_state.frames.pop() {
-                    Some(Frame::Callback { bottom, callback }) => {
-                        fuel.consume(Self::FUEL_PER_CALLBACK);
-                        match callback.call(
-                            ctx,
-                            Execution {
+                let has_memory = match top_state.frames.last() {
+                    // Errors must always be handled, as that is what releases memory.
+                    Some(
+                        Frame::Error(_)
+                        | Frame::Sequence {
+                            pending_error: Some(_),
+                            ..
+                        },
+                    ) => Ok(()),
+                    // All of the instructions that can allocate check for errors by themselves.
+                    Some(Frame::Lua { .. }) => Ok(()),
+                    // Rust code can't always return an error.
+                    _ => top_state
+                        .reserve_frames()
+                        .and_then(|_| ctx.ensure_headroom())
+                        .and_then(|_| ctx.probe_memory(Self::MEMORY_HEADROOM)),
+                };
+
+                if has_memory.is_err() {
+                    // Nothing has been done yet, so just try again if it is possible to free some
+                    // memory.
+                    if ctx.should_retry_allocation() {
+                        fuel.interrupt();
+                    } else {
+                        if let Some(&Frame::Callback { bottom, .. }) = top_state.frames.last() {
+                            top_state.frames.pop();
+                            top_state.stack.truncate(bottom);
+                        }
+                        top_state.frames.push(Frame::Error(ctx.memory_error()));
+                    }
+                } else {
+                    match top_state.frames.pop() {
+                        Some(Frame::Callback { bottom, callback }) => {
+                            fuel.consume(Self::FUEL_PER_CALLBACK);
+                            match callback.call(
+                                ctx,
+                                Execution {
+                                    executor: self,
+                                    fuel,
+                                    threads: &state.thread_stack,
+                                    upper_frames: &top_state.frames,
+                                },
+                                Stack::new(&mut top_state.stack, bottom),
+                            ) {
+                                Ok(CallbackReturn::Retry) => {
+                                    if ctx.should_retry_allocation() {
+                                        top_state.frames.push(Frame::Callback { bottom, callback });
+                                        fuel.interrupt();
+                                    } else {
+                                        top_state.stack.truncate(bottom);
+                                        top_state.frames.push(Frame::Error(ctx.memory_error()));
+                                    }
+                                }
+                                Ok(CallbackReturn::Return) => {
+                                    top_state.return_to(bottom);
+                                }
+                                Ok(CallbackReturn::Sequence(sequence)) => {
+                                    top_state.frames.push(Frame::Sequence {
+                                        bottom,
+                                        sequence,
+                                        pending_error: None,
+                                    });
+                                }
+                                Ok(CallbackReturn::Call { function, then }) => {
+                                    if let Some(sequence) = then {
+                                        top_state.frames.push(Frame::Sequence {
+                                            bottom,
+                                            sequence,
+                                            pending_error: None,
+                                        });
+                                    }
+                                    top_state.push_call_or_error(ctx, bottom, function);
+                                }
+                                Ok(CallbackReturn::Yield { to_thread, then }) => {
+                                    if let Some(sequence) = then {
+                                        top_state.frames.push(Frame::Sequence {
+                                            bottom,
+                                            sequence,
+                                            pending_error: None,
+                                        });
+                                    }
+                                    do_yield(
+                                        ctx,
+                                        &mut state.thread_stack,
+                                        top_state,
+                                        to_thread,
+                                        bottom,
+                                    );
+                                }
+                                Ok(CallbackReturn::Resume { thread, then }) => {
+                                    if let Some(sequence) = then {
+                                        top_state.frames.push(Frame::Sequence {
+                                            bottom,
+                                            sequence,
+                                            pending_error: None,
+                                        });
+                                    }
+                                    do_resume(
+                                        ctx,
+                                        &mut state.thread_stack,
+                                        top_state,
+                                        thread,
+                                        bottom,
+                                    );
+                                }
+                                Err(err) => {
+                                    top_state.stack.truncate(bottom);
+                                    top_state.frames.push(Frame::Error(err))
+                                }
+                            }
+                        }
+                        Some(Frame::Sequence {
+                            bottom,
+                            mut sequence,
+                            pending_error,
+                        }) => {
+                            fuel.consume(Self::FUEL_PER_SEQ_STEP);
+
+                            let exec = Execution {
                                 executor: self,
                                 fuel,
                                 threads: &state.thread_stack,
                                 upper_frames: &top_state.frames,
-                            },
-                            Stack::new(&mut top_state.stack, bottom),
-                        ) {
-                            Ok(CallbackReturn::Return) => {
-                                top_state.return_to(bottom);
-                            }
-                            Ok(CallbackReturn::Sequence(sequence)) => {
-                                top_state.frames.push(Frame::Sequence {
-                                    bottom,
-                                    sequence,
-                                    pending_error: None,
-                                });
-                            }
-                            Ok(CallbackReturn::Call { function, then }) => {
-                                if let Some(sequence) = then {
-                                    top_state.frames.push(Frame::Sequence {
-                                        bottom,
-                                        sequence,
-                                        pending_error: None,
-                                    });
-                                }
-                                top_state.push_call(bottom, function);
-                            }
-                            Ok(CallbackReturn::Yield { to_thread, then }) => {
-                                if let Some(sequence) = then {
-                                    top_state.frames.push(Frame::Sequence {
-                                        bottom,
-                                        sequence,
-                                        pending_error: None,
-                                    });
-                                }
-                                do_yield(
+                            };
+                            let poll = if let Some(err) = pending_error {
+                                sequence.error(
                                     ctx,
-                                    &mut state.thread_stack,
-                                    top_state,
-                                    to_thread,
-                                    bottom,
-                                );
-                            }
-                            Ok(CallbackReturn::Resume { thread, then }) => {
-                                if let Some(sequence) = then {
-                                    top_state.frames.push(Frame::Sequence {
-                                        bottom,
-                                        sequence,
-                                        pending_error: None,
-                                    });
-                                }
-                                do_resume(ctx, &mut state.thread_stack, top_state, thread, bottom);
-                            }
-                            Err(err) => {
-                                top_state.stack.truncate(bottom);
-                                top_state.frames.push(Frame::Error(err))
-                            }
-                        }
-                    }
-                    Some(Frame::Sequence {
-                        bottom,
-                        mut sequence,
-                        pending_error,
-                    }) => {
-                        fuel.consume(Self::FUEL_PER_SEQ_STEP);
+                                    exec,
+                                    err,
+                                    Stack::new(&mut top_state.stack, bottom),
+                                )
+                            } else {
+                                sequence.poll(ctx, exec, Stack::new(&mut top_state.stack, bottom))
+                            };
 
-                        let exec = Execution {
-                            executor: self,
-                            fuel,
-                            threads: &state.thread_stack,
-                            upper_frames: &top_state.frames,
-                        };
-                        let poll = if let Some(err) = pending_error {
-                            sequence.error(ctx, exec, err, Stack::new(&mut top_state.stack, bottom))
-                        } else {
-                            sequence.poll(ctx, exec, Stack::new(&mut top_state.stack, bottom))
-                        };
-
-                        match poll {
-                            Ok(SequencePoll::Pending) => {
-                                top_state.frames.push(Frame::Sequence {
-                                    bottom,
-                                    sequence,
-                                    pending_error: None,
-                                });
-                            }
-                            Ok(SequencePoll::Return) => {
-                                top_state.return_to(bottom);
-                            }
-                            Ok(SequencePoll::Call {
-                                function,
-                                bottom: rel_bottom,
-                            }) => {
-                                top_state.frames.push(Frame::Sequence {
-                                    bottom,
-                                    sequence,
-                                    pending_error: None,
-                                });
-                                top_state.push_call(bottom + rel_bottom, function);
-                            }
-                            Ok(SequencePoll::TailCall(function)) => {
-                                top_state.push_call(bottom, function);
-                            }
-                            Ok(SequencePoll::Yield {
-                                to_thread,
-                                bottom: rel_bottom,
-                            }) => {
-                                top_state.frames.push(Frame::Sequence {
-                                    bottom,
-                                    sequence,
-                                    pending_error: None,
-                                });
-                                do_yield(
-                                    ctx,
-                                    &mut state.thread_stack,
-                                    top_state,
+                            match poll {
+                                Ok(SequencePoll::Pending) => {
+                                    top_state.frames.push(Frame::Sequence {
+                                        bottom,
+                                        sequence,
+                                        pending_error: None,
+                                    });
+                                }
+                                Ok(SequencePoll::Return) => {
+                                    top_state.return_to(bottom);
+                                }
+                                Ok(SequencePoll::Call {
+                                    function,
+                                    bottom: rel_bottom,
+                                }) => {
+                                    top_state.frames.push(Frame::Sequence {
+                                        bottom,
+                                        sequence,
+                                        pending_error: None,
+                                    });
+                                    top_state.push_call_or_error(
+                                        ctx,
+                                        bottom + rel_bottom,
+                                        function,
+                                    );
+                                }
+                                Ok(SequencePoll::TailCall(function)) => {
+                                    top_state.push_call_or_error(ctx, bottom, function);
+                                }
+                                Ok(SequencePoll::Yield {
                                     to_thread,
-                                    bottom + rel_bottom,
-                                );
-                            }
-                            Ok(SequencePoll::TailYield(to_thread)) => {
-                                do_yield(
-                                    ctx,
-                                    &mut state.thread_stack,
-                                    top_state,
-                                    to_thread,
-                                    bottom,
-                                );
-                            }
-                            Ok(SequencePoll::Resume {
-                                thread,
-                                bottom: rel_bottom,
-                            }) => {
-                                top_state.frames.push(Frame::Sequence {
-                                    bottom,
-                                    sequence,
-                                    pending_error: None,
-                                });
-                                do_resume(
-                                    ctx,
-                                    &mut state.thread_stack,
-                                    top_state,
+                                    bottom: rel_bottom,
+                                }) => {
+                                    top_state.frames.push(Frame::Sequence {
+                                        bottom,
+                                        sequence,
+                                        pending_error: None,
+                                    });
+                                    do_yield(
+                                        ctx,
+                                        &mut state.thread_stack,
+                                        top_state,
+                                        to_thread,
+                                        bottom + rel_bottom,
+                                    );
+                                }
+                                Ok(SequencePoll::TailYield(to_thread)) => {
+                                    do_yield(
+                                        ctx,
+                                        &mut state.thread_stack,
+                                        top_state,
+                                        to_thread,
+                                        bottom,
+                                    );
+                                }
+                                Ok(SequencePoll::Resume {
                                     thread,
-                                    bottom + rel_bottom,
-                                );
-                            }
-                            Ok(SequencePoll::TailResume(thread)) => {
-                                do_resume(ctx, &mut state.thread_stack, top_state, thread, bottom);
-                            }
-                            Err(error) => {
-                                top_state.stack.truncate(bottom);
-                                top_state.frames.push(Frame::Error(error));
+                                    bottom: rel_bottom,
+                                }) => {
+                                    top_state.frames.push(Frame::Sequence {
+                                        bottom,
+                                        sequence,
+                                        pending_error: None,
+                                    });
+                                    do_resume(
+                                        ctx,
+                                        &mut state.thread_stack,
+                                        top_state,
+                                        thread,
+                                        bottom + rel_bottom,
+                                    );
+                                }
+                                Ok(SequencePoll::TailResume(thread)) => {
+                                    do_resume(
+                                        ctx,
+                                        &mut state.thread_stack,
+                                        top_state,
+                                        thread,
+                                        bottom,
+                                    );
+                                }
+                                Err(error) => {
+                                    top_state.stack.truncate(bottom);
+                                    top_state.frames.push(Frame::Error(error));
+                                }
                             }
                         }
-                    }
-                    Some(frame @ Frame::Lua { .. }) => {
-                        top_state.frames.push(frame);
+                        Some(frame @ Frame::Lua { .. }) => {
+                            top_state.frames.push(frame);
 
-                        let lua_frame = LuaFrame {
-                            state: top_state,
-                            thread: top_thread,
-                            fuel,
-                        };
-                        match run_vm(ctx, lua_frame, Self::VM_GRANULARITY) {
-                            Err(err) => {
-                                top_state.frames.push(Frame::Error(err.into()));
-                            }
-                            Ok(instructions_run) => {
-                                fuel.consume(instructions_run.try_into().unwrap());
+                            let lua_frame = LuaFrame {
+                                state: top_state,
+                                thread: top_thread,
+                                fuel,
+                            };
+                            match run_vm(ctx, lua_frame, Self::VM_GRANULARITY) {
+                                Err(err) => {
+                                    let is_memory_error = err.is_out_of_memory();
+                                    let retry = is_memory_error && ctx.should_retry_allocation();
+                                    if retry {
+                                        fuel.interrupt();
+                                    }
+                                    match top_state.frames.last_mut() {
+                                        // Instructions do not modify anything before they fail due to a
+                                        // lack of memory, so go back to the one that has just failed.
+                                        Some(Frame::Lua { pc, .. }) if retry => *pc -= 1,
+                                        _ if is_memory_error => {
+                                            top_state.frames.push(Frame::Error(ctx.memory_error()))
+                                        }
+                                        _ => top_state.frames.push(Frame::Error(err.into())),
+                                    }
+                                }
+                                Ok(instructions_run) => {
+                                    fuel.consume(instructions_run.try_into().unwrap());
+                                }
                             }
                         }
-                    }
-                    Some(Frame::Error(err)) => {
-                        match top_state
-                            .frames
-                            .pop()
-                            .expect("normal thread must have frame above error")
-                        {
-                            Frame::Lua { bottom, .. } => {
-                                top_state.close_upvalues(&ctx, bottom);
-                                top_state.stack.truncate(bottom);
-                                top_state.frames.push(Frame::Error(err));
-                            }
-                            Frame::Sequence {
-                                bottom,
-                                sequence,
-                                pending_error,
-                            } => {
-                                assert!(pending_error.is_none());
-                                top_state.frames.push(Frame::Sequence {
+                        Some(Frame::Error(err)) => {
+                            match top_state
+                                .frames
+                                .pop()
+                                .expect("normal thread must have frame above error")
+                            {
+                                Frame::Lua { bottom, .. } => {
+                                    top_state.close_upvalues(&ctx, bottom);
+                                    top_state.stack.truncate(bottom);
+                                    top_state.frames.push(Frame::Error(err));
+                                }
+                                Frame::Sequence {
                                     bottom,
                                     sequence,
-                                    pending_error: Some(err),
-                                });
+                                    pending_error,
+                                } => {
+                                    assert!(pending_error.is_none());
+                                    if err.is_out_of_memory() {
+                                        // This sequence may handle the error and continue. Everything
+                                        // used by the failed function has just been released, so now is
+                                        // the best time to collect garbage.
+                                        ctx.metrics().out_of_memory();
+                                        fuel.interrupt();
+                                    }
+                                    top_state.frames.push(Frame::Sequence {
+                                        bottom,
+                                        sequence,
+                                        pending_error: Some(err),
+                                    });
+                                }
+                                frame => panic!("tried to wind through improper frame {frame:?}"),
                             }
-                            frame => panic!("tried to wind through improper frame {frame:?}"),
                         }
+                        _ => panic!("tried to step invalid frame type"),
                     }
-                    _ => panic!("tried to step invalid frame type"),
                 }
             }
 
+            ctx.progress();
             fuel.consume(Self::FUEL_PER_STEP);
 
             if !fuel.should_continue() {

@@ -1,6 +1,7 @@
-use std::fmt;
+use alloc::string::{String, ToString};
+use core::fmt;
 
-use piccolo::{table::NextValue, Table, Value};
+use piccolo::{table::NextValue, Integer, Table, Value};
 use serde::de;
 use thiserror::Error;
 
@@ -107,7 +108,7 @@ impl<'gc> de::Deserializer<'gc> for Deserializer<'gc> {
         V: de::Visitor<'gc>,
     {
         if let Some(i) = self.value.to_integer() {
-            visitor.visit_i64(i)
+            visitor.visit_i64(i.into())
         } else {
             Err(Error::TypeError {
                 expected: "integer",
@@ -156,7 +157,7 @@ impl<'gc> de::Deserializer<'gc> for Deserializer<'gc> {
         V: de::Visitor<'gc>,
     {
         if let Some(f) = self.value.to_number() {
-            visitor.visit_f64(f)
+            visitor.visit_f64(f.into())
         } else {
             Err(Error::TypeError {
                 expected: "number",
@@ -372,7 +373,7 @@ impl<'gc> de::Deserializer<'gc> for Deserializer<'gc> {
 
 pub struct Seq<'gc> {
     table: Table<'gc>,
-    ind: i64,
+    ind: Integer,
 }
 
 impl<'gc> Seq<'gc> {
@@ -404,12 +405,12 @@ impl<'gc> de::SeqAccess<'gc> for Seq<'gc> {
 
 pub struct Tuple<'gc> {
     table: Table<'gc>,
-    len: i64,
-    ind: i64,
+    len: Integer,
+    ind: Integer,
 }
 
 impl<'gc> Tuple<'gc> {
-    fn new(table: Table<'gc>, len: i64) -> Self {
+    fn new(table: Table<'gc>, len: Integer) -> Self {
         Self { table, len, ind: 1 }
     }
 }

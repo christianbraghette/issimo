@@ -1,11 +1,15 @@
-use std::{
+use alloc::format;
+use core::{
     cell::RefMut,
     hash::{Hash, Hasher},
 };
 
 use allocator_api2::vec;
 use gc_arena::{
-    allocator_api::MetricsAlloc, lock::RefLock, Collect, Finalization, Gc, GcWeak, Mutation,
+    allocator_api::{self, MetricsAlloc},
+    lock::RefLock,
+    metrics::MemoryError,
+    Collect, Finalization, Gc, GcWeak, Mutation,
 };
 use thiserror::Error;
 
@@ -13,6 +17,7 @@ use crate::{
     closure::{UpValue, UpValueState},
     fuel::count_fuel,
     meta_ops,
+    table::TableError,
     types::{RegisterIndex, VarCount},
     BoxSequence, Callback, Closure, Context, Error, FromMultiValue, Fuel, Function, IntoMultiValue,
     String, Table, UserData, Value,
@@ -69,7 +74,7 @@ impl<'gc> Eq for Thread<'gc> {}
 
 impl<'gc> Hash for Thread<'gc> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        Gc::as_ptr(self.0).hash(state)
+        Gc::id(self.0).hash(state)
     }
 }
 
@@ -85,6 +90,13 @@ impl<'gc> Thread<'gc> {
         );
         ctx.finalizers().register_thread(&ctx, p);
         Thread(p)
+    }
+
+    /// Like [`Thread::new`], but returns an error if there is not enough memory.
+    pub fn try_new(ctx: Context<'gc>) -> Result<Thread<'gc>, MemoryError> {
+        ctx.ensure_headroom()?;
+        ctx.finalizers().reserve_thread(&ctx)?;
+        Ok(Self::new(ctx))
     }
 
     pub fn from_inner(inner: Gc<'gc, ThreadInner<'gc>>) -> Self {
@@ -137,6 +149,18 @@ impl<'gc> Thread<'gc> {
         Ok(state
             .take_result()
             .and_then(|vals| Ok(T::from_multi_value(ctx, vals)?)))
+    }
+
+    /// Reserve the memory needed to resume this thread with the given number of arguments. Does nothing
+    /// if it is running.
+    pub(crate) fn reserve_resume(self, mc: &Mutation<'gc>, args: usize) -> Result<(), MemoryError> {
+        let Ok(mut state) = self.0.try_borrow_mut(mc) else {
+            return Ok(());
+        };
+        match state.frames.last() {
+            Some(&Frame::Start(function)) => state.reserve_call(mc, function, args),
+            _ => state.reserve_stack(args),
+        }
     }
 
     /// If the thread is in `Suspended` mode, resume it.
@@ -354,6 +378,75 @@ impl<'gc> ThreadState<'gc> {
                     }
                 }
             },
+        }
+    }
+
+    /// The number of frames that can always be pushed without allocating, after a successful call to
+    /// `reserve_frames`.
+    const FRAME_HEADROOM: usize = 4;
+
+    pub(super) fn reserve_frames(&mut self) -> Result<(), MemoryError> {
+        allocator_api::try_reserve(&mut self.frames, Self::FRAME_HEADROOM)
+    }
+
+    pub(super) fn reserve_stack(&mut self, additional: usize) -> Result<(), MemoryError> {
+        allocator_api::try_reserve(&mut self.stack, additional)
+    }
+
+    /// Reserve the memory needed to push `extra_args` values to the stack, and then call the given
+    /// function.
+    ///
+    /// This also makes sure that there is some memory for small objects, which the VM allocates without
+    /// checking for errors in between calls.
+    pub(super) fn reserve_call(
+        &mut self,
+        mc: &Mutation<'gc>,
+        function: Function<'gc>,
+        extra_args: usize,
+    ) -> Result<(), MemoryError> {
+        mc.ensure_headroom()?;
+        self.reserve_frames()?;
+        let stack_size = match function {
+            Function::Closure(closure) => closure.prototype().stack_size as usize,
+            Function::Callback(_) => 0,
+        };
+        self.reserve_stack(extra_args + stack_size)
+    }
+
+    /// Like `push_call`, but if there is not enough memory it pushes an error instead.
+    pub(super) fn push_call_or_error(
+        &mut self,
+        ctx: Context<'gc>,
+        bottom: usize,
+        function: Function<'gc>,
+    ) {
+        match self.reserve_call(&ctx, function, 0) {
+            Ok(()) => self.push_call(bottom, function),
+            Err(_) => {
+                self.stack.truncate(bottom);
+                self.frames.push(Frame::Error(ctx.memory_error()));
+            }
+        }
+    }
+
+    /// Release most of the unused memory. Stacks never shrink by themselves.
+    pub(crate) fn shrink(&mut self) {
+        fn shrink<T>(vec: &mut vec::Vec<T, MetricsAlloc<'_>>, headroom: usize) {
+            let capacity = vec.len() + vec.len() / 4 + headroom;
+            if vec.capacity() > capacity * 2 {
+                allocator_api::try_shrink_to(vec, capacity);
+            }
+        }
+        shrink(&mut self.frames, Self::FRAME_HEADROOM);
+        shrink(&mut self.stack, 16);
+        shrink(&mut self.open_upvalues, 4);
+    }
+
+    /// The index in the stack of the given register, the top frame must be a Lua frame.
+    fn register_index(&self, reg: RegisterIndex) -> usize {
+        match self.frames.last() {
+            Some(Frame::Lua { base, .. }) => *base + reg.0 as usize,
+            _ => panic!("top frame is not lua frame"),
         }
     }
 
@@ -608,6 +701,7 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
             self.fuel
                 .consume(count_fuel(Self::FUEL_PER_ITEM, varargs_len));
 
+            allocator_api::try_reserve(&mut self.state.stack, varargs_len)?;
             *is_variable = true;
             self.state.stack.truncate(dest);
             self.state
@@ -664,9 +758,12 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
         for i in 0..set_count {
             if let Some(inc) = start.checked_add(1) {
                 start = inc;
-                table
-                    .set_raw(mc, inc.into(), self.state.stack[table_ind + 2 + i])
-                    .unwrap();
+                match table.set_raw(mc, inc.into(), self.state.stack[table_ind + 2 + i]) {
+                    Ok(_) => {}
+                    // Running this again will set the same values.
+                    Err(TableError::OutOfMemory(err)) => return Err(err.into()),
+                    Err(TableError::InvalidKey(_)) => unreachable!(),
+                }
             } else {
                 break;
             }
@@ -691,6 +788,10 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
         args: VarCount,
         returns: VarCount,
     ) -> Result<(), VMError> {
+        // Nothing can be modified before this, as this instruction may be executed again.
+        let call = meta_ops::call(ctx, self.state.stack[self.state.register_index(func)])?;
+        self.state.reserve_call(&ctx, call, 0)?;
+
         let Some(Frame::Lua {
             expected_return,
             is_variable,
@@ -713,7 +814,6 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
             .map(|c| c as usize)
             .unwrap_or(self.state.stack.len() - function_index - 1);
 
-        let call = meta_ops::call(ctx, self.state.stack[function_index])?;
         *expected_return = Some(LuaReturn::Normal(returns));
 
         self.fuel
@@ -737,6 +837,10 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
         arg_count: u8,
         returns: VarCount,
     ) -> Result<(), VMError> {
+        // Nothing can be modified before this, as this instruction may be executed again.
+        let call = meta_ops::call(ctx, self.state.stack[self.state.register_index(func)])?;
+        self.state.reserve_call(&ctx, call, arg_count as usize)?;
+
         let Some(Frame::Lua {
             expected_return,
             is_variable,
@@ -758,7 +862,6 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
         let function_index = *base + func.0 as usize;
         let top = function_index + 1 + arg_count;
 
-        let call = meta_ops::call(ctx, self.state.stack[function_index])?;
         *expected_return = Some(LuaReturn::Normal(returns));
 
         self.fuel
@@ -780,11 +883,13 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
     /// Nothing at all in the frame is invalidated, other than optionally placing the return value.
     pub(super) fn call_meta_function(
         self,
-        _ctx: Context<'gc>,
+        ctx: Context<'gc>,
         func: Function<'gc>,
         args: &[Value<'gc>],
         meta_ret: MetaReturn,
     ) -> Result<(), VMError> {
+        self.state.reserve_call(&ctx, func, args.len())?;
+
         let Some(Frame::Lua {
             expected_return,
             is_variable,
@@ -825,6 +930,10 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
         func: RegisterIndex,
         args: VarCount,
     ) -> Result<(), VMError> {
+        // Nothing can be modified before this, as this instruction may be executed again.
+        let call = meta_ops::call(ctx, self.state.stack[self.state.register_index(func)])?;
+        self.state.reserve_call(&ctx, call, 0)?;
+
         let Some(&mut Frame::Lua {
             bottom,
             base,
@@ -846,8 +955,6 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
             .to_constant()
             .map(|c| c as usize)
             .unwrap_or(self.state.stack.len() - function_index - 1);
-
-        let call = meta_ops::call(ctx, self.state.stack[function_index])?;
 
         self.state.close_upvalues(&ctx, bottom);
         self.state.frames.pop();
@@ -941,7 +1048,7 @@ impl<'gc, 'a> LuaRegisters<'gc, 'a> {
     pub(super) fn get_upvalue(&self, mc: &Mutation<'gc>, upvalue: UpValue<'gc>) -> Value<'gc> {
         match upvalue.get() {
             UpValueState::Open(open_upvalue) => {
-                if open_upvalue.thread.as_ptr() == Gc::as_ptr(self.thread.0) {
+                if GcWeak::id(open_upvalue.thread) == Gc::id(self.thread.0) {
                     assert!(
                         open_upvalue.stack_index < self.bottom,
                         "upvalues must be above the current Lua frame"
@@ -963,7 +1070,7 @@ impl<'gc, 'a> LuaRegisters<'gc, 'a> {
     ) {
         match upvalue.get() {
             UpValueState::Open(open_upvalue) => {
-                if open_upvalue.thread.as_ptr() == Gc::as_ptr(self.thread.0) {
+                if GcWeak::id(open_upvalue.thread) == Gc::id(self.thread.0) {
                     assert!(
                         open_upvalue.stack_index < self.bottom,
                         "upvalues must be above the current Lua frame"
@@ -992,7 +1099,7 @@ impl<'gc, 'a> LuaRegisters<'gc, 'a> {
         for &upval in &self.open_upvalues[start..] {
             match upval.get() {
                 UpValueState::Open(open_upvalue) => {
-                    assert!(open_upvalue.thread.as_ptr() == Gc::as_ptr(self.thread.0));
+                    assert!(GcWeak::id(open_upvalue.thread) == Gc::id(self.thread.0));
                     upval.set(
                         mc,
                         UpValueState::Closed(if open_upvalue.stack_index < self.base {

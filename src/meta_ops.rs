@@ -1,12 +1,15 @@
-use std::io::Write;
+use core::fmt::Write;
 
-use gc_arena::Collect;
+use gc_arena::{metrics::MemoryError, Collect};
 use thiserror::Error;
 
 use crate::async_callback::{AsyncSequence, Locals};
 use crate::{async_sequence, SequenceReturn, Stack};
 use crate::{
-    table::InvalidTableKey, Callback, CallbackReturn, Context, Function, IntoValue, Table, Value,
+    num::integer_eq_number,
+    table::{InvalidTableKey, TableError},
+    value::{intern_display, ByteCounter, ByteWriter},
+    Callback, CallbackReturn, Context, Function, Integer, IntoValue, String, Table, Value,
 };
 
 /// An enum of every possible Lua metamethod.
@@ -155,6 +158,17 @@ pub enum MetaOperatorError {
     IndexKeyError(#[from] InvalidTableKey),
     #[error("concatenation result is too long")]
     ConcatOverflow,
+    #[error("not enough memory")]
+    OutOfMemory(#[from] MemoryError),
+}
+
+impl From<TableError> for MetaOperatorError {
+    fn from(err: TableError) -> Self {
+        match err {
+            TableError::InvalidKey(err) => err.into(),
+            TableError::OutOfMemory(err) => err.into(),
+        }
+    }
 }
 
 #[derive(Debug, Copy, Clone, Error)]
@@ -179,51 +193,66 @@ fn get_metamethod<'gc>(
         .filter(|v| !v.is_nil())
 }
 
+/// The number of steps in a chain of `__index` or `__newindex` tables that are directly followed.
+/// Longer (or infinite) chains return control to the `Executor`.
+const MAX_DIRECT_CHAIN: usize = 16;
+
 pub fn index<'gc>(
     ctx: Context<'gc>,
-    table: Value<'gc>,
+    mut table: Value<'gc>,
     key: Value<'gc>,
 ) -> Result<MetaResult<'gc, 2>, MetaOperatorError> {
-    let idx = match table {
-        Value::Table(table) => {
-            let v = table.get_value(ctx, key);
-            if !v.is_nil() {
-                return Ok(MetaResult::Value(v));
+    let mut steps = 0;
+    let idx = loop {
+        let idx = match table {
+            Value::Table(table) => {
+                let v = table.get_value(ctx, key);
+                if !v.is_nil() {
+                    return Ok(MetaResult::Value(v));
+                }
+
+                let idx = if let Some(mt) = table.metatable() {
+                    mt.get_value(ctx, MetaMethod::Index)
+                } else {
+                    Value::Nil
+                };
+
+                if idx.is_nil() {
+                    return Ok(MetaResult::Value(Value::Nil));
+                }
+
+                idx
             }
+            Value::UserData(u) if u.metatable().is_some() => {
+                let idx = if let Some(mt) = u.metatable() {
+                    mt.get_value(ctx, MetaMethod::Index)
+                } else {
+                    Value::Nil
+                };
 
-            let idx = if let Some(mt) = table.metatable() {
-                mt.get_value(ctx, MetaMethod::Index)
-            } else {
-                Value::Nil
-            };
+                if idx.is_nil() {
+                    return Err(MetaOperatorError::Unary(
+                        MetaMethod::Index,
+                        table.type_name(),
+                    ));
+                }
 
-            if idx.is_nil() {
-                return Ok(MetaResult::Value(Value::Nil));
+                idx
             }
-
-            idx
-        }
-        Value::UserData(u) if u.metatable().is_some() => {
-            let idx = if let Some(mt) = u.metatable() {
-                mt.get_value(ctx, MetaMethod::Index)
-            } else {
-                Value::Nil
-            };
-
-            if idx.is_nil() {
+            _ => {
                 return Err(MetaOperatorError::Unary(
                     MetaMethod::Index,
                     table.type_name(),
-                ));
+                ))
             }
+        };
 
-            idx
-        }
-        _ => {
-            return Err(MetaOperatorError::Unary(
-                MetaMethod::Index,
-                table.type_name(),
-            ))
+        match idx {
+            Value::Table(_) if steps < MAX_DIRECT_CHAIN => {
+                steps += 1;
+                table = idx;
+            }
+            _ => break idx,
         }
     };
 
@@ -281,51 +310,64 @@ pub fn index<'gc>(
 
 pub fn new_index<'gc>(
     ctx: Context<'gc>,
-    table: Value<'gc>,
+    mut table: Value<'gc>,
     key: Value<'gc>,
     value: Value<'gc>,
 ) -> Result<Option<MetaCall<'gc, 3>>, MetaOperatorError> {
-    let idx = match table {
-        Value::Table(table) => {
-            let v = table.get_value(ctx, key);
-            if !v.is_nil() {
-                // If the value is present in the table, then we do not invoke the metamethod.
-                table.set_raw(&ctx, key, value)?;
-                return Ok(None);
+    let mut steps = 0;
+    let idx = loop {
+        let idx = match table {
+            Value::Table(table) => {
+                let v = table.get_value(ctx, key);
+                if !v.is_nil() {
+                    // If the value is present in the table, then we do not invoke the metamethod.
+                    table.set_raw(&ctx, key, value)?;
+                    return Ok(None);
+                }
+
+                let idx = if let Some(mt) = table.metatable() {
+                    mt.get_value(ctx, MetaMethod::NewIndex)
+                } else {
+                    Value::Nil
+                };
+
+                if idx.is_nil() {
+                    // If we do not have a __newindex metamethod, then just set the table value
+                    // directly.
+                    table.set_raw(&ctx, key, value)?;
+                    return Ok(None);
+                }
+
+                idx
             }
+            Value::UserData(u) if u.metatable().is_some() => {
+                let idx = if let Some(mt) = u.metatable() {
+                    mt.get_value(ctx, MetaMethod::NewIndex)
+                } else {
+                    Value::Nil
+                };
 
-            let idx = if let Some(mt) = table.metatable() {
-                mt.get_value(ctx, MetaMethod::NewIndex)
-            } else {
-                Value::Nil
-            };
+                if idx.is_nil() {
+                    return Err(
+                        MetaOperatorError::Unary(MetaMethod::NewIndex, table.type_name()).into(),
+                    );
+                }
 
-            if idx.is_nil() {
-                // If we do not have a __newindex metamethod, then just set the table value
-                // directly.
-                table.set_raw(&ctx, key, value)?;
-                return Ok(None);
+                idx
             }
-
-            idx
-        }
-        Value::UserData(u) if u.metatable().is_some() => {
-            let idx = if let Some(mt) = u.metatable() {
-                mt.get_value(ctx, MetaMethod::NewIndex)
-            } else {
-                Value::Nil
-            };
-
-            if idx.is_nil() {
+            _ => {
                 return Err(
                     MetaOperatorError::Unary(MetaMethod::NewIndex, table.type_name()).into(),
                 );
             }
+        };
 
-            idx
-        }
-        _ => {
-            return Err(MetaOperatorError::Unary(MetaMethod::NewIndex, table.type_name()).into());
+        match idx {
+            Value::Table(_) if steps < MAX_DIRECT_CHAIN => {
+                steps += 1;
+                table = idx;
+            }
+            _ => break idx,
         }
     };
 
@@ -426,7 +468,7 @@ pub fn tostring<'gc>(
 
     Ok(match v {
         v @ Value::String(_) => MetaResult::Value(v),
-        v => MetaResult::Value(ctx.intern(v.display().to_string().as_bytes()).into()),
+        v => MetaResult::Value(intern_display(ctx, v.display()).into()),
     })
 }
 
@@ -443,14 +485,14 @@ pub fn equal<'gc>(
         (Value::Boolean(_), _) => Value::Boolean(false).into(),
 
         (Value::Integer(a), Value::Integer(b)) => Value::Boolean(a == b).into(),
-        (Value::Integer(a), Value::Number(b)) => Value::Boolean(a as f64 == b).into(),
+        (Value::Integer(a), Value::Number(b)) => Value::Boolean(integer_eq_number(a, b)).into(),
         (Value::Integer(_), _) => Value::Boolean(false).into(),
 
         (Value::Number(a), Value::Number(b)) => Value::Boolean(a == b).into(),
-        (Value::Number(a), Value::Integer(b)) => Value::Boolean(b as f64 == a).into(),
+        (Value::Number(a), Value::Integer(b)) => Value::Boolean(integer_eq_number(b, a)).into(),
         (Value::Number(_), _) => Value::Boolean(false).into(),
 
-        (Value::String(a), Value::String(b)) => Value::Boolean(a == b).into(),
+        (Value::String(a), Value::String(b)) => Value::Boolean(a.fast_eq(b)).into(),
         (Value::String(_), _) => Value::Boolean(false).into(),
 
         (Value::Function(a), Value::Function(b)) => Value::Boolean(a == b).into(),
@@ -758,68 +800,65 @@ pub fn concat<'gc>(
     lhs: Value<'gc>,
     rhs: Value<'gc>,
 ) -> Result<MetaResult<'gc, 2>, MetaOperatorError> {
-    meta_metaop(ctx, lhs, rhs, MetaMethod::Concat, |ctx, a, b| {
-        if a.is_implicit_string() && b.is_implicit_string() {
-            let mut bytes = Vec::new();
-            for value in [a, b] {
-                match value {
-                    Value::Integer(i) => write!(&mut bytes, "{}", i).unwrap(),
-                    Value::Number(n) => write!(&mut bytes, "{}", n).unwrap(),
-                    Value::String(s) => bytes.extend(s.as_bytes()),
-                    _ => return None,
-                }
-            }
-            Some(Value::String(ctx.intern(&bytes)))
-        } else {
-            None
-        }
-    })
+    if let Some(s) = concat_strings(ctx, &[lhs, rhs], b"")? {
+        return Ok(Value::String(s).into());
+    }
+    meta_metaop(ctx, lhs, rhs, MetaMethod::Concat, |_, _, _| None)
 }
 
-/// Returns an estimate of the length of the concatenation of a list of values,
-/// or returns [`None`] if any value is not implicitly coercible to a string.
-fn estimate_concatenated_len<'gc>(
+/// Concatenate a list of values directly into a new string, without allocating temporary memory.
+///
+/// Returns `Ok(None)` if any value is not implicitly coercible to a string.
+fn concat_strings<'gc>(
+    ctx: Context<'gc>,
     values: &[Value<'gc>],
-) -> Result<Option<usize>, MetaOperatorError> {
-    let mut len = 0usize;
+    separator: &[u8],
+) -> Result<Option<String<'gc>>, MetaOperatorError> {
+    let mut len = values
+        .len()
+        .saturating_sub(1)
+        .checked_mul(separator.len())
+        .ok_or(MetaOperatorError::ConcatOverflow)?;
     for value in values {
         let value_len = match value {
-            // ilog10 panics for values <= 0
-            Value::Integer(i) => i.abs().max(1).ilog10() as usize + i.is_negative() as usize,
-            Value::Number(_n) => 10,
             Value::String(s) => s.as_bytes().len(),
+            Value::Integer(_) | Value::Number(_) => {
+                let mut counter = ByteCounter(0);
+                write!(counter, "{}", value.display())
+                    .map_err(|_| MetaOperatorError::ConcatOverflow)?;
+                counter.0
+            }
             _ => return Ok(None),
         };
         len = len
             .checked_add(value_len)
             .ok_or(MetaOperatorError::ConcatOverflow)?;
     }
-    Ok(Some(len))
+    if Integer::try_from(len).is_err() {
+        return Err(MetaOperatorError::ConcatOverflow);
+    }
+
+    let string = ctx.try_build_string(len, |buffer| {
+        let mut writer = ByteWriter(buffer);
+        for (i, value) in values.iter().enumerate() {
+            if i > 0 {
+                writer.write_bytes(separator);
+            }
+            match value {
+                Value::String(s) => writer.write_bytes(s.as_bytes()),
+                value => write!(writer, "{}", value.display()).unwrap(),
+            }
+        }
+    })?;
+    Ok(Some(string))
 }
 
 pub fn concat_many<'gc>(
     ctx: Context<'gc>,
     values: &[Value<'gc>],
 ) -> Result<ConcatMetaResult<'gc>, MetaOperatorError> {
-    // Fast path scope; never loops, returns if successful, otherwise
-    // breaks to fall back to the slow impl.
-    loop {
-        // Since we have to make two passes to check for complex types,
-        // estimate the length in the first pass.
-        let Some(len) = estimate_concatenated_len(values)? else {
-            break;
-        };
-
-        let mut bytes = Vec::with_capacity(len);
-        for value in values {
-            match value {
-                Value::Integer(i) => write!(&mut bytes, "{}", i).unwrap(),
-                Value::Number(n) => write!(&mut bytes, "{}", n).unwrap(),
-                Value::String(s) => bytes.extend(s.as_bytes()),
-                _ => unreachable!(),
-            }
-        }
-        return Ok(ConcatMetaResult::Value(Value::String(ctx.intern(&bytes))));
+    if let Some(s) = concat_strings(ctx, values, b"")? {
+        return Ok(ConcatMetaResult::Value(Value::String(s)));
     }
 
     // Fall back to a sequence-based implemenation to handle metamethods
@@ -851,51 +890,10 @@ pub fn concat_separated<'gc>(
         return concat_many(ctx, values);
     }
 
-    // Fast path scope; never loops, returns if successful, otherwise
-    // breaks to fall back to the slow impl.
-    loop {
-        let sep_str = match separator.into_string(ctx) {
-            Some(s) => s,
-            None => break,
-        };
-
-        // Since we have to make two passes to check for complex types,
-        // estimate the length in the first pass.
-        let Some(len) = estimate_concatenated_len(values)? else {
-            break;
-        };
-
-        let sep_count = values.len().saturating_sub(1);
-        let total_len = sep_count
-            .checked_mul(sep_str.len() as usize)
-            .and_then(|l| l.checked_add(len))
-            .ok_or(MetaOperatorError::ConcatOverflow)?;
-
-        // Should this be allocated in-place in the GC heap?
-        let mut bytes = Vec::with_capacity(total_len);
-
-        let mut iter = values.iter();
-        if let Some(val) = iter.next() {
-            match val {
-                Value::Integer(i) => write!(&mut bytes, "{}", i).unwrap(),
-                Value::Number(n) => write!(&mut bytes, "{}", n).unwrap(),
-                Value::String(s) => bytes.extend(s.as_bytes()),
-                _ => unreachable!(),
-            }
-
-            while let Some(val) = iter.next() {
-                bytes.extend(&*sep_str);
-                match val {
-                    Value::Integer(i) => write!(&mut bytes, "{}", i).unwrap(),
-                    Value::Number(n) => write!(&mut bytes, "{}", n).unwrap(),
-                    Value::String(s) => bytes.extend(s.as_bytes()),
-                    _ => unreachable!(),
-                }
-            }
+    if let Some(sep) = separator.into_string(ctx) {
+        if let Some(s) = concat_strings(ctx, values, &sep)? {
+            return Ok(ConcatMetaResult::Value(Value::String(s)));
         }
-        drop(iter);
-
-        return Ok(ConcatMetaResult::Value(Value::String(ctx.intern(&bytes))));
     }
 
     // Fall back to a sequence-based implemenation to handle metamethods

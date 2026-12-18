@@ -1,10 +1,13 @@
-use std::hash::{Hash, Hasher};
+use core::{
+    fmt,
+    hash::{Hash, Hasher},
+};
 
-use allocator_api2::{boxed, vec, SliceExt};
-use gc_arena::{allocator_api::MetricsAlloc, lock::Lock, Collect, Gc, Mutation};
+use gc_arena::{lock::Lock, metrics::MemoryError, Collect, Gc, GcVec, Mutation, Tail};
 use thiserror::Error;
 
 use crate::{
+    compiler::string_utils::estimate_tokens,
     compiler::{self, CompiledPrototype, FunctionRef, LineNumber},
     opcode::OpCode,
     thread::OpenUpValue,
@@ -21,7 +24,14 @@ pub enum CompilerError {
     Parsing(#[from] compiler::ParseError),
     #[error("compile error")]
     Compilation(#[from] compiler::CompileError),
+    #[error("not enough memory")]
+    OutOfMemory(#[from] MemoryError),
 }
+
+/// The maximum memory required to compile a chunk, for every token of source code. The measured values
+/// are between 18 and 40 words, depending on the code.
+const COMPILER_MEMORY_PER_TOKEN: usize = 42 * core::mem::size_of::<usize>();
+const COMPILER_MEMORY_BASE: usize = 1024;
 
 /// A compiled Lua function.
 ///
@@ -38,11 +48,11 @@ pub struct FunctionPrototype<'gc> {
     pub fixed_params: u8,
     pub has_varargs: bool,
     pub stack_size: u16,
-    pub constants: boxed::Box<[Constant<String<'gc>>], MetricsAlloc<'gc>>,
-    pub opcodes: boxed::Box<[OpCode], MetricsAlloc<'gc>>,
-    pub opcode_line_numbers: boxed::Box<[(usize, LineNumber)], MetricsAlloc<'gc>>,
-    pub upvalues: boxed::Box<[UpValueDescriptor], MetricsAlloc<'gc>>,
-    pub prototypes: boxed::Box<[Gc<'gc, FunctionPrototype<'gc>>], MetricsAlloc<'gc>>,
+    pub constants: GcVec<'gc, Constant<String<'gc>>>,
+    pub opcodes: GcVec<'gc, OpCode>,
+    pub opcode_line_numbers: GcVec<'gc, (usize, LineNumber)>,
+    pub upvalues: GcVec<'gc, UpValueDescriptor>,
+    pub prototypes: GcVec<'gc, Gc<'gc, FunctionPrototype<'gc>>>,
 }
 
 impl<'gc> FunctionPrototype<'gc> {
@@ -66,28 +76,16 @@ impl<'gc> FunctionPrototype<'gc> {
             compiled_function: &CompiledPrototype<S>,
             map_string: impl Fn(&S) -> String<'gc> + Copy,
         ) -> FunctionPrototype<'gc> {
-            let alloc = MetricsAlloc::new(mc);
-
-            let mut constants = vec::Vec::new_in(alloc.clone());
-            constants.extend(
-                compiled_function
-                    .constants
+            let cf = compiled_function;
+            let constants = GcVec::from_iter(
+                mc,
+                cf.constants
                     .iter()
                     .map(|c| c.as_string_ref().map_string(map_string)),
             );
-
-            let opcodes = SliceExt::to_vec_in(compiled_function.opcodes.as_slice(), alloc.clone());
-            let opcode_line_numbers = SliceExt::to_vec_in(
-                compiled_function.opcode_line_numbers.as_slice(),
-                alloc.clone(),
-            );
-            let upvalues =
-                SliceExt::to_vec_in(compiled_function.upvalues.as_slice(), alloc.clone());
-
-            let mut prototypes = vec::Vec::new_in(alloc);
-            prototypes.extend(
-                compiled_function
-                    .prototypes
+            let prototypes = GcVec::from_iter(
+                mc,
+                cf.prototypes
                     .iter()
                     .map(|cf| Gc::new(mc, new(mc, chunk_name, cf, map_string))),
             );
@@ -101,11 +99,11 @@ impl<'gc> FunctionPrototype<'gc> {
                 fixed_params: compiled_function.fixed_params,
                 has_varargs: compiled_function.has_varargs,
                 stack_size: compiled_function.stack_size,
-                constants: constants.into_boxed_slice(),
-                opcodes: opcodes.into_boxed_slice(),
-                opcode_line_numbers: opcode_line_numbers.into_boxed_slice(),
-                upvalues: upvalues.into_boxed_slice(),
-                prototypes: prototypes.into_boxed_slice(),
+                constants,
+                opcodes: GcVec::from_slice(mc, &cf.opcodes),
+                opcode_line_numbers: GcVec::from_slice(mc, &cf.opcode_line_numbers),
+                upvalues: GcVec::from_slice(mc, &cf.upvalues),
+                prototypes,
             }
         }
 
@@ -128,10 +126,21 @@ impl<'gc> FunctionPrototype<'gc> {
             }
         }
 
+        // Individual allocations can't fail inside of the compiler, so check beforehand if there is
+        // enough memory for everything.
+        ctx.probe_memory(
+            estimate_tokens(source)
+                .saturating_mul(COMPILER_MEMORY_PER_TOKEN)
+                .saturating_add(COMPILER_MEMORY_BASE),
+        )?;
+
         let interner = Interner(ctx);
 
-        let chunk = compiler::parse_chunk(source, interner)?;
-        let compiled_function = compiler::compile_chunk(&chunk, interner)?;
+        let compiled_function = {
+            // Drop the syntax tree as soon as possible, to limit the peak memory usage.
+            let chunk = compiler::parse_chunk(source, interner, ctx.max_nesting())?;
+            compiler::compile_chunk(&chunk, interner)?
+        };
 
         Ok(FunctionPrototype::from_compiled(
             &ctx,
@@ -184,12 +193,8 @@ pub enum ClosureError {
     RequiresEnv,
 }
 
-#[derive(Debug, Collect)]
-#[collect(no_drop)]
-pub struct ClosureInner<'gc> {
-    proto: Gc<'gc, FunctionPrototype<'gc>>,
-    upvalues: vec::Vec<UpValue<'gc>, MetricsAlloc<'gc>>,
-}
+/// A prototype, followed by its upvalues.
+pub type ClosureInner<'gc> = Tail<Gc<'gc, FunctionPrototype<'gc>>, UpValue<'gc>>;
 
 /// A garbage collected pointer to an executable Lua function.
 ///
@@ -197,9 +202,18 @@ pub struct ClosureInner<'gc> {
 /// free variables that it references, and as such, calling a `Closure` may reference (and mutate!)
 /// these closed over variables. In Lua jargon, these references that closures "close over" are
 /// called "upvalues".
-#[derive(Debug, Copy, Clone, Collect)]
+#[derive(Copy, Clone, Collect)]
 #[collect(no_drop)]
 pub struct Closure<'gc>(Gc<'gc, ClosureInner<'gc>>);
+
+impl<'gc> fmt::Debug for Closure<'gc> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Closure")
+            .field("proto", &*self.prototype())
+            .field("upvalues", &self.upvalues())
+            .finish()
+    }
+}
 
 impl<'gc> PartialEq for Closure<'gc> {
     fn eq(&self, other: &Closure<'gc>) -> bool {
@@ -211,7 +225,7 @@ impl<'gc> Eq for Closure<'gc> {}
 
 impl<'gc> Hash for Closure<'gc> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        Gc::as_ptr(self.0).hash(state)
+        Gc::id(self.0).hash(state)
     }
 }
 
@@ -223,30 +237,30 @@ impl<'gc> Closure<'gc> {
         environment: Option<Table<'gc>>,
     ) -> Result<Closure<'gc>, ClosureError> {
         let proto = Gc::new(mc, proto);
-        let mut upvalues = vec::Vec::new_in(MetricsAlloc::new(mc));
+        let mut env = None;
 
         if !proto.upvalues.is_empty() {
             if proto.upvalues.len() > 1 || proto.upvalues[0] != UpValueDescriptor::Environment {
                 return Err(ClosureError::HasUpValues);
             } else if let Some(environment) = environment {
-                upvalues.push(UpValue(Gc::new(
+                env = Some(UpValue::new(
                     mc,
-                    Lock::new(UpValueState::Closed(Value::Table(environment))),
-                )));
+                    UpValueState::Closed(Value::Table(environment)),
+                ));
             } else {
                 return Err(ClosureError::RequiresEnv);
             }
         }
 
-        Ok(Closure(Gc::new(mc, ClosureInner { proto, upvalues })))
+        Ok(Self::from_parts(mc, proto, env.into_iter()))
     }
 
     pub fn from_parts(
         mc: &Mutation<'gc>,
         proto: Gc<'gc, FunctionPrototype<'gc>>,
-        upvalues: vec::Vec<UpValue<'gc>, MetricsAlloc<'gc>>,
+        upvalues: impl ExactSizeIterator<Item = UpValue<'gc>>,
     ) -> Self {
-        Self(Gc::new(mc, ClosureInner { proto, upvalues }))
+        Self(Gc::new_tail(mc, proto, upvalues))
     }
 
     pub fn from_inner(inner: Gc<'gc, ClosureInner<'gc>>) -> Self {
@@ -278,10 +292,10 @@ impl<'gc> Closure<'gc> {
     }
 
     pub fn prototype(self) -> Gc<'gc, FunctionPrototype<'gc>> {
-        self.0.proto
+        *self.0.head()
     }
 
     pub fn upvalues(self) -> &'gc [UpValue<'gc>] {
-        &Gc::as_ref(self.0).upvalues
+        self.0.tail()
     }
 }

@@ -1,14 +1,14 @@
-use std::{
+use core::{
     fmt,
     hash::{Hash, Hasher},
-    i64, mem,
+    mem,
 };
 
 use gc_arena::{lock::RefLock, Collect, Gc, Mutation};
 
-use crate::{Context, FromValue, IntoValue, TypeError, Value};
+use crate::{Context, FromValue, Integer, IntoValue, TypeError, Value};
 
-use super::raw::{InvalidTableKey, NextValue, RawTable};
+use super::raw::{InvalidTableKey, NextValue, RawTable, TableError};
 
 pub type TableInner<'gc> = RefLock<TableState<'gc>>;
 
@@ -46,13 +46,13 @@ impl<'gc> Eq for Table<'gc> {}
 
 impl<'gc> Hash for Table<'gc> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        Gc::as_ptr(self.0).hash(state)
+        Gc::id(self.0).hash(state)
     }
 }
 
 impl<'gc> Table<'gc> {
     pub fn new(mc: &Mutation<'gc>) -> Table<'gc> {
-        Self::from_parts(mc, RawTable::new(mc), None)
+        Self::from_parts(mc, RawTable::new(), None)
     }
 
     pub fn from_parts(
@@ -90,7 +90,7 @@ impl<'gc> Table<'gc> {
         ctx: Context<'gc>,
         key: K,
         value: V,
-    ) -> Result<Value<'gc>, InvalidTableKey> {
+    ) -> Result<Value<'gc>, TableError> {
         self.set_raw(&ctx, key.into_value(ctx), value.into_value(ctx))
     }
 
@@ -100,15 +100,30 @@ impl<'gc> Table<'gc> {
 
     /// A convenience method over [`Table::set`] for setting a string field of a table.
     ///
-    /// It behaves exactly the same as [`Table::set`], except since this only accepts string keys,
-    /// we know it cannot possibly error.
+    /// It behaves exactly the same as [`Table::set_unlimited`], except since this only accepts string
+    /// keys, we know it cannot possibly error.
     pub fn set_field<V: IntoValue<'gc>>(
         self,
         ctx: Context<'gc>,
         key: &'static str,
         value: V,
     ) -> Value<'gc> {
-        self.set(ctx, key, value).unwrap()
+        self.set_unlimited(ctx, key, value).unwrap()
+    }
+
+    /// Like [`Table::set`], but allowed to exceed the memory limit. Only use this if it isn't possible
+    /// to return an error, and for a limited amount of data.
+    pub fn set_unlimited<K: IntoValue<'gc>, V: IntoValue<'gc>>(
+        self,
+        ctx: Context<'gc>,
+        key: K,
+        value: V,
+    ) -> Result<Value<'gc>, InvalidTableKey> {
+        let (key, value) = (key.into_value(ctx), value.into_value(ctx));
+        self.0
+            .borrow_mut(&ctx)
+            .raw_table
+            .set_unlimited(&ctx, key, value)
     }
 
     /// Get a value from this table without any automatic type conversion.
@@ -122,8 +137,8 @@ impl<'gc> Table<'gc> {
         mc: &Mutation<'gc>,
         key: Value<'gc>,
         value: Value<'gc>,
-    ) -> Result<Value<'gc>, InvalidTableKey> {
-        self.0.borrow_mut(&mc).raw_table.set(key, value)
+    ) -> Result<Value<'gc>, TableError> {
+        self.0.borrow_mut(&mc).raw_table.set(mc, key, value)
     }
 
     /// Returns a 'border' for this table.
@@ -133,7 +148,7 @@ impl<'gc> Table<'gc> {
     ///
     /// If a table has exactly one border, it is called a 'sequence', and this border is the table's
     /// length.
-    pub fn length(self) -> i64 {
+    pub fn length(self) -> Integer {
         self.0.borrow().raw_table.length()
     }
 
@@ -231,7 +246,7 @@ impl<'gc> fmt::Debug for TableState<'gc> {
                         .field("raw_table", &t.raw_table)
                         .field(
                             "metatable",
-                            &Some(format_args!("Table({:p})", Gc::as_ptr(meta.into_inner()))),
+                            &Some(format_args!("Table({:p})", Gc::id(meta.into_inner()))),
                         )
                         .finish(),
                     None => f

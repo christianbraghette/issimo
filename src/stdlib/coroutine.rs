@@ -9,7 +9,9 @@ pub fn load_coroutine<'gc>(ctx: Context<'gc>) {
         ctx,
         "create",
         Callback::from_fn(&ctx, |ctx, _, mut stack| {
-            let thread = Thread::new(ctx);
+            let Ok(thread) = Thread::try_new(ctx) else {
+                return Ok(CallbackReturn::Retry);
+            };
             thread
                 .start_suspended(&ctx, meta_ops::call(ctx, stack.get(0))?)
                 .unwrap();

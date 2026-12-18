@@ -1,7 +1,9 @@
-use std::{
+use core::{
     fmt::{self, Write as _},
     str,
 };
+
+use crate::{num::Unsigned, Integer, Number};
 
 pub fn trim_whitespace(mut s: &[u8]) -> &[u8] {
     s = &s[s.iter().position(|&c| !is_space(c)).unwrap_or(s.len())..];
@@ -112,72 +114,60 @@ pub fn debug_utf8_lossy(input: &[u8]) -> impl fmt::Debug + '_ {
     StringDebug(input)
 }
 
-pub fn read_integer(s: &[u8]) -> Option<i64> {
+pub fn read_integer(s: &[u8]) -> Option<Integer> {
     read_hex_integer(s).or_else(|| read_dec_integer(s))
 }
 
-pub fn read_dec_integer(s: &[u8]) -> Option<i64> {
+/// Read a decimal integer, returns `None` if it does not fit in an `Integer`.
+pub fn read_dec_integer(s: &[u8]) -> Option<Integer> {
     let (is_neg, s) = read_neg(s);
 
     if s.is_empty() {
         return None;
     }
 
-    let mut i: u64 = 0;
+    let mut i: Unsigned = 0;
     for &c in s {
-        let d = from_digit(c)? as u64;
+        let d = from_digit(c)? as Unsigned;
         i = i.checked_mul(10)?.checked_add(d)?;
     }
 
     if is_neg {
-        if i <= i64::MAX as u64 {
-            Some(-(i as i64))
-        } else if i == i64::MAX as u64 + 1 {
-            Some(i64::MIN)
-        } else {
-            None
-        }
+        0i32.checked_sub_unsigned(i)
     } else {
         i.try_into().ok()
     }
 }
 
-pub fn read_hex_integer(s: &[u8]) -> Option<i64> {
+/// Read a hexadecimal integer. As in PUC-Rio Lua, values that do not fit in an `Integer` wrap
+/// around: `0xffffffff == -1`.
+pub fn read_hex_integer(s: &[u8]) -> Option<Integer> {
     let (is_neg, s) = read_neg(s);
 
     if s.len() < 3 || s[0] != b'0' || (s[1] != b'x' && s[1] != b'X') {
         return None;
     }
 
-    let mut i: u64 = 0;
+    let mut i: Unsigned = 0;
     for &c in &s[2..] {
-        let d = from_hex_digit(c)? as u64;
-        i = i.checked_mul(16)?.checked_add(d)?;
+        let d = from_hex_digit(c)? as Unsigned;
+        i = i << 4 | d;
     }
 
-    if is_neg {
-        if i <= i64::MAX as u64 {
-            Some(-(i as i64))
-        } else if i == i64::MAX as u64 + 1 {
-            Some(i64::MIN)
-        } else {
-            None
-        }
-    } else {
-        i.try_into().ok()
-    }
+    let i = i as Integer;
+    Some(if is_neg { i.wrapping_neg() } else { i })
 }
 
-pub fn read_float(s: &[u8]) -> Option<f64> {
+pub fn read_float(s: &[u8]) -> Option<Number> {
     read_hex_float(s).or_else(|| read_dec_float(s))
 }
 
-pub fn read_dec_float(s: &[u8]) -> Option<f64> {
+pub fn read_dec_float(s: &[u8]) -> Option<Number> {
     let s = str::from_utf8(s).ok()?;
     str::parse(s).ok()
 }
 
-pub fn read_hex_float(s: &[u8]) -> Option<f64> {
+pub fn read_hex_float(s: &[u8]) -> Option<Number> {
     const MAX_SIGNIFICANT_DIGITS: u32 = 30;
 
     let (is_neg, s) = read_neg(s);
@@ -243,7 +233,7 @@ pub fn read_hex_float(s: &[u8]) -> Option<f64> {
         base = -base;
     }
 
-    Some(ldexp(base, exp))
+    Some(ldexp(base, exp) as Number)
 }
 
 fn ldexp(mut val: f64, exp: i32) -> f64 {
@@ -349,9 +339,67 @@ pub fn is_hex_digit(c: u8) -> bool {
     from_hex_digit(c).is_some()
 }
 
+/// Quickly count the number of tokens in some source code.
+///
+/// The result is only approximate, but it is never much lower than the actual number of tokens, even
+/// if the source code is not valid.
+pub fn estimate_tokens(source: &[u8]) -> usize {
+    let mut count = 0;
+    let mut i = 0;
+    while let Some(&c) = source.get(i) {
+        let rest = &source[i..];
+        let len = match c {
+            _ if is_space(c) => 1,
+            b'-' if rest.starts_with(b"--") => {
+                let comment = &rest[2..];
+                // Comments with `[=[` are counted as if they were code, this is uncommon.
+                if comment.starts_with(b"[[") {
+                    let end = comment.windows(2).position(|w| w == b"]]");
+                    end.map_or(rest.len(), |end| end + 4)
+                } else if comment.starts_with(b"[=") {
+                    2
+                } else {
+                    rest.iter()
+                        .position(|&c| is_newline(c))
+                        .unwrap_or(rest.len())
+                }
+            }
+            b'"' | b'\'' => {
+                count += 1;
+                let mut len = 1;
+                while len < rest.len() && rest[len] != c && !is_newline(rest[len]) {
+                    len += if rest[len] == b'\\' { 2 } else { 1 };
+                }
+                len + 1
+            }
+            _ => {
+                count += 1;
+                let word = rest.iter().position(|&c| !is_alpha(c) && !is_digit(c));
+                word.unwrap_or(rest.len()).max(1)
+            }
+        };
+        i += len;
+    }
+    count
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::prelude::rust_2021::*;
+
+    #[test]
+    fn token_estimates() {
+        assert_eq!(estimate_tokens(b""), 0);
+        assert_eq!(estimate_tokens(b" local x_1 = 10 + y -- z z z\n f()"), 9);
+        assert_eq!(
+            estimate_tokens(b"--[[ a b\n c ]] x = 'a \\' b' .. \"c\""),
+            6
+        );
+        assert_eq!(estimate_tokens(b"x = 'unfinished"), 3);
+        assert_eq!(estimate_tokens(b"x = 'unfinished\\"), 3);
+        assert_eq!(estimate_tokens(b"--[[ unfinished"), 0);
+    }
 
     #[test]
     fn trim_whitespace_works() {

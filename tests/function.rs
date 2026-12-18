@@ -9,25 +9,25 @@ fn function_compose_bind() -> Result<(), ExternError> {
             &ctx,
             [
                 Callback::from_fn(&ctx, |ctx, _, mut stack| {
-                    let i: Variadic<Vec<i64>> = stack.consume(ctx)?;
-                    stack.replace(ctx, i.into_iter().sum::<i64>());
+                    let i: Variadic<Vec<i32>> = stack.consume(ctx)?;
+                    stack.replace(ctx, i.into_iter().sum::<i32>());
                     Ok(CallbackReturn::Return)
                 })
                 .into(),
                 Callback::from_fn(&ctx, |ctx, _, mut stack| {
-                    let i: i64 = stack.consume(ctx)?;
+                    let i: i32 = stack.consume(ctx)?;
                     stack.replace(ctx, i * 2);
                     Ok(CallbackReturn::Return)
                 })
                 .into(),
                 Callback::from_fn(&ctx, |ctx, _, mut stack| {
-                    let i: i64 = stack.consume(ctx)?;
+                    let i: i32 = stack.consume(ctx)?;
                     stack.replace(ctx, i + 1);
                     Ok(CallbackReturn::Return)
                 })
                 .into(),
                 Callback::from_fn(&ctx, |ctx, _, mut stack| {
-                    let i: i64 = stack.consume(ctx)?;
+                    let i: i32 = stack.consume(ctx)?;
                     stack.replace(ctx, i * 3);
                     Ok(CallbackReturn::Return)
                 })
@@ -39,6 +39,6 @@ fn function_compose_bind() -> Result<(), ExternError> {
         Ok(ctx.stash(Executor::start(ctx, composed_functions, 1)))
     })?;
 
-    assert_eq!(lua.execute::<i64>(&executor)?, 33);
+    assert_eq!(lua.execute::<i32>(&executor)?, 33);
     Ok(())
 }

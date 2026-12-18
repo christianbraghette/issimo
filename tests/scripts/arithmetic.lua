@@ -1,20 +1,20 @@
 
 do
     assert(1 << 1 == 2)
-    assert(9223372036854775807 << 0 == 9223372036854775807)
-    assert((1 << 63) - 1 == 9223372036854775807)
+    assert(2147483647 << 0 == 2147483647)
+    assert((1 << 31) - 1 == 2147483647)
 
     -- Shift right is logical (unsigned)
-    assert(-1 >> 1 == 9223372036854775807)
+    assert(-1 >> 1 == 2147483647)
 end
 
 do
     -- Check overflow cases
-    assert(1 << 64 == 0)
-    assert(-1 >> 64 == 0)
+    assert(1 << 32 == 0)
+    assert(-1 >> 32 == 0)
 
-    assert(1 << (1 << 32) == 0)
-    assert(1 >> (1 << 32) == 0)
+    assert(1 << (1 << 30) == 0)
+    assert(1 >> (1 << 30) == 0)
 end
 
 do

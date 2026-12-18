@@ -1,10 +1,8 @@
-use std::{
-    collections::{hash_map, VecDeque},
-    fmt, iter, mem,
-};
+use alloc::{boxed::Box, collections::VecDeque, vec, vec::Vec};
+use core::{fmt, iter, mem};
 
-use ahash::HashMap;
 use gc_arena::Collect;
+use hashbrown::hash_map;
 use thiserror::Error;
 
 use crate::{
@@ -33,7 +31,7 @@ use super::{
         TableConstructor, UnaryOperator, WhileStatement,
     },
     register_allocator::RegisterAllocator,
-    StringInterner,
+    HashMap, StringInterner,
 };
 
 #[derive(Debug, Copy, Clone, Error)]
@@ -177,8 +175,8 @@ pub fn compile_chunk<S: StringInterner>(
 
 struct Compiler<S: StringInterner> {
     string_interner: S,
-    current_function: CompilerFunction<S::String>,
-    upper_functions: Vec<CompilerFunction<S::String>>,
+    current_function: Box<CompilerFunction<S::String>>,
+    upper_functions: Vec<Box<CompilerFunction<S::String>>>,
 }
 
 struct CompilerFunction<S> {
@@ -474,6 +472,7 @@ impl<S: StringInterner> Compiler<S> {
         }
     }
 
+    #[inline(never)]
     fn return_statement(
         &mut self,
         return_statement: &ReturnStatement<S::String>,
@@ -507,20 +506,17 @@ impl<S: StringInterner> Compiler<S> {
         }
 
         let count = self.push_arguments(returns)?;
+        // If all of the registers are in use then there are no return values, and the start is unused.
+        let start = self.current_function.register_allocator.stack_top();
         self.current_function.operations.push(Operation::Return {
-            start: RegisterIndex(
-                self.current_function
-                    .register_allocator
-                    .stack_top()
-                    .try_into()
-                    .unwrap(),
-            ),
+            start: RegisterIndex(start.try_into().unwrap_or(0)),
             count,
         });
 
         Ok(())
     }
 
+    #[inline(never)]
     fn if_statement(
         &mut self,
         if_statement: &IfStatement<S::String>,
@@ -557,6 +553,7 @@ impl<S: StringInterner> Compiler<S> {
         Ok(())
     }
 
+    #[inline(never)]
     fn for_statement(
         &mut self,
         for_statement: &ForStatement<S::String>,
@@ -721,6 +718,7 @@ impl<S: StringInterner> Compiler<S> {
         Ok(())
     }
 
+    #[inline(never)]
     fn while_statement(
         &mut self,
         while_statement: &WhileStatement<S::String>,
@@ -745,6 +743,7 @@ impl<S: StringInterner> Compiler<S> {
         Ok(())
     }
 
+    #[inline(never)]
     fn repeat_statement(
         &mut self,
         repeat_statement: &RepeatStatement<S::String>,
@@ -776,6 +775,7 @@ impl<S: StringInterner> Compiler<S> {
         Ok(())
     }
 
+    #[inline(never)]
     fn function_statement(
         &mut self,
         function_statement: &FunctionStatement<S::String>,
@@ -864,6 +864,7 @@ impl<S: StringInterner> Compiler<S> {
         Ok(())
     }
 
+    #[inline(never)]
     fn local_statement(
         &mut self,
         local_statement: &LocalStatement<S::String>,
@@ -935,6 +936,7 @@ impl<S: StringInterner> Compiler<S> {
         Ok(())
     }
 
+    #[inline(never)]
     fn function_call_statement(
         &mut self,
         function_call: &FunctionCallStatement<S::String>,
@@ -972,6 +974,7 @@ impl<S: StringInterner> Compiler<S> {
         Ok(())
     }
 
+    #[inline(never)]
     fn assignment_statement(
         &mut self,
         assignment: &AssignmentStatement<S::String>,
@@ -1071,6 +1074,7 @@ impl<S: StringInterner> Compiler<S> {
         Ok(())
     }
 
+    #[inline(never)]
     fn local_function_statement(
         &mut self,
         local_function: &LocalFunctionStatement<S::String>,
@@ -1150,6 +1154,7 @@ impl<S: StringInterner> Compiler<S> {
         })
     }
 
+    #[inline(never)]
     fn table_constructor_expression(
         &mut self,
         table_constructor: &TableConstructor<S::String>,
@@ -1180,6 +1185,7 @@ impl<S: StringInterner> Compiler<S> {
         })
     }
 
+    #[inline(never)]
     fn function_expression(
         &mut self,
         function: &FunctionDefinition<S::String>,
@@ -1256,6 +1262,7 @@ impl<S: StringInterner> Compiler<S> {
         }
     }
 
+    #[inline(never)]
     fn unary_operator_expression(
         &mut self,
         unop: UnaryOperator,
@@ -1273,6 +1280,7 @@ impl<S: StringInterner> Compiler<S> {
         })
     }
 
+    #[inline(never)]
     fn binary_operator_expression(
         &mut self,
         left: ExprDescriptor<S::String>,
@@ -1337,6 +1345,7 @@ impl<S: StringInterner> Compiler<S> {
         }
     }
 
+    #[inline(never)]
     fn new_prototype(
         &mut self,
         reference: FunctionRef<S::String>,
@@ -1344,18 +1353,11 @@ impl<S: StringInterner> Compiler<S> {
         has_varargs: bool,
         body: &Block<S::String>,
     ) -> Result<PrototypeIndex, CompileErrorKind> {
-        let old_current = mem::replace(
-            &mut self.current_function,
-            CompilerFunction::start(reference, parameters, has_varargs)?,
-        );
-        self.upper_functions.push(old_current);
+        let function = CompilerFunction::start(reference, parameters, has_varargs)?;
+        self.upper_functions
+            .push(mem::replace(&mut self.current_function, function));
         self.block(body)?;
-        let proto = mem::replace(
-            &mut self.current_function,
-            self.upper_functions.pop().unwrap(),
-        )
-        .finish()?;
-        self.current_function.functions.push(proto);
+        self.finish_function()?;
         Ok(PrototypeIndex(
             (self.current_function.functions.len() - 1)
                 .try_into()
@@ -1363,6 +1365,16 @@ impl<S: StringInterner> Compiler<S> {
         ))
     }
 
+    // Not a part of `new_prototype`, as this uses a lot of stack space and that function is recursive.
+    #[inline(never)]
+    fn finish_function(&mut self) -> Result<(), CompileErrorKind> {
+        let upper_function = self.upper_functions.pop().unwrap();
+        let proto = mem::replace(&mut self.current_function, upper_function).finish()?;
+        self.current_function.functions.push(proto);
+        Ok(())
+    }
+
+    #[inline(never)]
     fn find_variable(
         &mut self,
         name: S::String,
@@ -1473,6 +1485,7 @@ impl<S: StringInterner> Compiler<S> {
         jl
     }
 
+    #[inline(never)]
     fn jump(&mut self, target: JumpLabel<S::String>) -> Result<(), CompileErrorKind> {
         let jmp_inst = self.current_function.operations.len();
         let current_stack_top = self.current_function.register_allocator.stack_top();
@@ -1525,6 +1538,7 @@ impl<S: StringInterner> Compiler<S> {
         Ok(())
     }
 
+    #[inline(never)]
     fn jump_target(&mut self, jump_label: JumpLabel<S::String>) -> Result<(), CompileErrorKind> {
         let target_instruction = self.current_function.operations.len();
         let current_stack_top = self.current_function.register_allocator.stack_top();
@@ -1587,6 +1601,7 @@ impl<S: StringInterner> Compiler<S> {
         Ok(())
     }
 
+    #[inline(never)]
     fn get_constant(
         &mut self,
         constant: Constant<S::String>,
@@ -2280,6 +2295,9 @@ impl<S: StringInterner> Compiler<S> {
                         let next = exprs.pop_front().unwrap();
                         self.expr_discharge(next, ExprDestination::Register(new))?;
                         count += 1;
+                    } else if count == 1 {
+                        // There will never be a register for the next value.
+                        return Err(CompileErrorKind::Registers);
                     } else {
                         self.current_function.operations.push(Operation::Concat {
                             dest: source,
@@ -2472,18 +2490,19 @@ impl<S: StringInterner> Compiler<S> {
 }
 
 impl<S: Clone> CompilerFunction<S> {
+    #[inline(never)]
     fn start(
         reference: FunctionRef<S>,
         parameters: &[S],
         has_varargs: bool,
-    ) -> Result<CompilerFunction<S>, CompileErrorKind> {
+    ) -> Result<Box<CompilerFunction<S>>, CompileErrorKind> {
         let current_line_number = match reference {
             FunctionRef::Named(_, ln) => ln,
             FunctionRef::Expression(ln) => ln,
             FunctionRef::Chunk => LineNumber(0),
         };
 
-        let mut function = CompilerFunction {
+        let mut function = Box::new(CompilerFunction {
             reference,
             constants: Vec::new(),
             constant_table: HashMap::default(),
@@ -2500,7 +2519,7 @@ impl<S: Clone> CompilerFunction<S> {
             operations: Vec::new(),
             operation_lines: Vec::new(),
             current_line_number,
-        };
+        });
 
         let fixed_params: u8 = parameters
             .len()

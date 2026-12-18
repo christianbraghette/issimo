@@ -1,4 +1,6 @@
-use std::{char, fmt};
+use crate::{Integer, Number};
+use alloc::vec::Vec;
+use core::{char, fmt};
 
 use gc_arena::Collect;
 use thiserror::Error;
@@ -72,8 +74,8 @@ pub enum Token<S> {
     RightBrace,
     /// Numerals are only lexed as integers in the range [-(2^63-1), 2^63-1], otherwise they will be
     /// lexed as floats.
-    Integer(i64),
-    Float(f64),
+    Integer(Integer),
+    Float(Number),
     Name(S),
     String(S),
 }
@@ -244,7 +246,7 @@ pub enum LexError {
 /// A 0-indexed line number of the current source input.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Collect)]
 #[collect(require_static)]
-pub struct LineNumber(pub u64);
+pub struct LineNumber(pub u32);
 
 impl fmt::Display for LineNumber {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -257,7 +259,7 @@ pub struct Lexer<'a, S> {
     interner: S,
     peek_count: usize,
     string_buffer: Vec<u8>,
-    line_number: u64,
+    line_number: u32,
 }
 
 impl<'a, S> Lexer<'a, S>
@@ -920,7 +922,8 @@ fn get_reserved_word_token<S>(word: &[u8]) -> Option<Token<S>> {
 
 #[cfg(test)]
 mod tests {
-    use std::rc::Rc;
+    use alloc::rc::Rc;
+    use std::prelude::rust_2021::*;
 
     use crate::compiler::interning::BasicInterner;
 
@@ -937,7 +940,7 @@ mod tests {
         assert!(i == tokens.len(), "not enough tokens");
     }
 
-    fn test_tokens_lines(source: &str, tokens: &[(Token<Rc<[u8]>>, u64)]) {
+    fn test_tokens_lines(source: &str, tokens: &[(Token<Rc<[u8]>>, u32)]) {
         let mut lexer = Lexer::new(source.as_bytes(), BasicInterner::default());
         let mut i = 0;
         loop {
@@ -1042,11 +1045,12 @@ mod tests {
                 0x8.4P0
                 .123E-10
                 0x99999999999999999999999999999999p999999999999999999999999999999
-                9223372036854775807
-                9223372036854775808
+                2147483647
+                2147483648
+                0xffffffff
             "#,
             &[
-                Token::Integer(0xdeadbeef),
+                Token::Integer(0xdeadbeef_u32 as Integer),
                 Token::Integer(12345),
                 Token::Float(12345.0),
                 Token::Float(3.1415e-2),
@@ -1054,9 +1058,11 @@ mod tests {
                 Token::Float(42.625),
                 Token::Float(8.25),
                 Token::Float(0.123e-10),
-                Token::Float(f64::INFINITY),
-                Token::Integer(9223372036854775807),
-                Token::Float(9223372036854775808.0),
+                Token::Float(Number::INFINITY),
+                Token::Integer(2147483647),
+                Token::Float(2147483648.0),
+                // Hexadecimal integers wrap around
+                Token::Integer(-1),
             ],
         );
     }

@@ -63,7 +63,7 @@ fn tail_call_trivial_callback() -> Result<(), ExternError> {
         Ok(ctx.stash(Executor::start(ctx, closure.into(), ())))
     })?;
 
-    assert_eq!(lua.execute::<(i64, i64, i64)>(&executor)?, (1, 2, 3));
+    assert_eq!(lua.execute::<(i32, i32, i32)>(&executor)?, (1, 2, 3));
     Ok(())
 }
 
@@ -75,7 +75,7 @@ fn loopy_callback() -> Result<(), ExternError> {
         let callback = Callback::from_fn(&ctx, |ctx, _, _| {
             #[derive(Collect)]
             #[collect(require_static)]
-            struct Cont(i64);
+            struct Cont(i32);
 
             impl<'gc> Sequence<'gc> for Cont {
                 fn poll(

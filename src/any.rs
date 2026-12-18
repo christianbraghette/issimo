@@ -1,4 +1,4 @@
-use std::{
+use core::{
     any::TypeId,
     fmt,
     hash::{Hash, Hasher},
@@ -72,7 +72,7 @@ where
 {
     fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
         fmt.debug_struct("Any")
-            .field("data", &Gc::as_ptr(self.0))
+            .field("data", &Gc::id(self.0))
             .field("metadata", self.metadata())
             .field("type_id", &(self.type_id()))
             .finish()
@@ -89,7 +89,7 @@ impl<'gc, M> Eq for Any<'gc, M> {}
 
 impl<'gc, M> Hash for Any<'gc, M> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        Gc::as_ptr(self.0).hash(state)
+        Gc::id(self.0).hash(state)
     }
 }
 

@@ -1,3 +1,9 @@
+#![no_std]
+
+extern crate alloc;
+#[cfg(any(feature = "std", test))]
+extern crate std;
+
 pub mod any;
 pub mod async_callback;
 pub mod callback;
@@ -9,9 +15,11 @@ pub mod error;
 pub mod finalizers;
 pub mod fuel;
 pub mod function;
+#[cfg(feature = "std")]
 pub mod io;
 pub mod lua;
 pub mod meta_ops;
+pub mod num;
 pub mod opcode;
 pub mod registry;
 pub mod stack;
@@ -24,6 +32,8 @@ pub mod types;
 pub mod userdata;
 pub mod value;
 
+pub use gc_arena::metrics::MemoryError;
+
 pub use self::{
     async_callback::{async_sequence, SequenceReturn},
     callback::{BoxSequence, Callback, CallbackFn, CallbackReturn, Sequence, SequencePoll},
@@ -35,6 +45,7 @@ pub use self::{
     function::Function,
     lua::{Context, Lua},
     meta_ops::MetaMethod,
+    num::{Integer, Number},
     registry::{Registry, Singleton},
     stack::Stack,
     stash::{

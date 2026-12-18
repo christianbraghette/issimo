@@ -1,6 +1,7 @@
-use std::fmt;
+use alloc::string::{String, ToString};
+use core::fmt;
 
-use piccolo::{Context, Table, Value};
+use piccolo::{Context, Integer, IntoValue, Table, Value};
 use serde::ser;
 use thiserror::Error;
 
@@ -91,7 +92,8 @@ impl<'gc> ser::Serializer for Serializer<'gc> {
     }
 
     fn serialize_i64(self, v: i64) -> Result<Value<'gc>, Error> {
-        Ok(Value::Integer(v))
+        // Uses a float if it is out of range
+        Ok(v.into_value(self.ctx))
     }
 
     fn serialize_u8(self, v: u8) -> Result<Value<'gc>, Error> {
@@ -107,11 +109,7 @@ impl<'gc> ser::Serializer for Serializer<'gc> {
     }
 
     fn serialize_u64(self, v: u64) -> Result<Value<'gc>, Error> {
-        if let Ok(i) = i64::try_from(v) {
-            Ok(Value::Integer(i))
-        } else {
-            self.serialize_f64(v as f64)
-        }
+        Ok(v.into_value(self.ctx))
     }
 
     fn serialize_f32(self, v: f32) -> Result<Value<'gc>, Error> {
@@ -119,7 +117,7 @@ impl<'gc> ser::Serializer for Serializer<'gc> {
     }
 
     fn serialize_f64(self, v: f64) -> Result<Value<'gc>, Error> {
-        Ok(Value::Number(v))
+        Ok(v.into_value(self.ctx))
     }
 
     fn serialize_char(self, v: char) -> Result<Value<'gc>, Error> {
@@ -246,7 +244,7 @@ pub struct SerializeSeq<'gc> {
     ctx: Context<'gc>,
     options: Options,
     table: Table<'gc>,
-    ind: i64,
+    ind: Integer,
 }
 
 impl<'gc> SerializeSeq<'gc> {
@@ -417,7 +415,7 @@ pub struct SerializeTupleVariant<'gc> {
     options: Options,
     variant: &'static str,
     table: Table<'gc>,
-    ind: i64,
+    ind: Integer,
 }
 
 impl<'gc> SerializeTupleVariant<'gc> {

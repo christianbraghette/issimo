@@ -1,7 +1,10 @@
-use std::{array, iter, ops, string::String as StdString};
+use alloc::borrow::ToOwned;
+use alloc::{string::String as StdString, vec::Vec};
+use core::{array, iter, ops};
 
 use crate::{
-    Callback, Closure, Context, Function, String, Table, Thread, TypeError, UserData, Value,
+    Callback, Closure, Context, Function, Integer, Number, String, Table, Thread, TypeError,
+    UserData, Value,
 };
 
 pub trait IntoValue<'gc> {
@@ -21,8 +24,8 @@ macro_rules! impl_into {
 }
 impl_into!(
     bool,
-    i64,
-    f64,
+    i32,
+    f32,
     String<'gc>,
     Table<'gc>,
     Function<'gc>,
@@ -44,11 +47,29 @@ macro_rules! impl_int_into {
         )*
     };
 }
-impl_int_into!(i8, u8, i16, u16, i32, u32);
+impl_int_into!(i8, u8, i16, u16);
 
-impl<'gc> IntoValue<'gc> for f32 {
+/// Types which may not fit in a Lua integer. Values that are out of range are converted to a float,
+/// in the same way as for integer literals in Lua.
+macro_rules! impl_wide_int_into {
+    ($($i:ty),* $(,)?) => {
+        $(
+            impl<'gc> IntoValue<'gc> for $i {
+                fn into_value(self, _: Context<'gc>) -> Value<'gc> {
+                    match Integer::try_from(self) {
+                        Ok(i) => Value::Integer(i),
+                        Err(_) => Value::Number(self as Number),
+                    }
+                }
+            }
+        )*
+    };
+}
+impl_wide_int_into!(u32, i64, u64);
+
+impl<'gc> IntoValue<'gc> for f64 {
     fn into_value(self, _: Context<'gc>) -> Value<'gc> {
-        Value::Number(self.into())
+        Value::Number(self as Number)
     }
 }
 
@@ -72,6 +93,7 @@ impl_copy_into!(
     u8,
     u16,
     u32,
+    u64,
     f32,
     f64,
     String<'gc>,
@@ -121,7 +143,9 @@ impl<'gc, T: IntoValue<'gc>> IntoValue<'gc> for Vec<T> {
     fn into_value(self, ctx: Context<'gc>) -> Value<'gc> {
         let table = Table::new(&ctx);
         for (i, v) in self.into_iter().enumerate() {
-            table.set(ctx, i64::try_from(i).unwrap() + 1, v).unwrap();
+            table
+                .set_unlimited(ctx, Integer::try_from(i).unwrap() + 1, v)
+                .unwrap();
         }
         table.into()
     }
@@ -134,7 +158,9 @@ where
     fn into_value(self, ctx: Context<'gc>) -> Value<'gc> {
         let table = Table::new(&ctx);
         for (i, v) in self.iter().enumerate() {
-            table.set(ctx, i64::try_from(i).unwrap() + 1, v).unwrap();
+            table
+                .set_unlimited(ctx, Integer::try_from(i).unwrap() + 1, v)
+                .unwrap();
         }
         table.into()
     }
@@ -147,7 +173,9 @@ where
     fn into_value(self, ctx: Context<'gc>) -> Value<'gc> {
         let table = Table::new(&ctx);
         for (i, v) in self.into_iter().enumerate() {
-            table.set(ctx, i64::try_from(i).unwrap() + 1, v).unwrap();
+            table
+                .set_unlimited(ctx, Integer::try_from(i).unwrap() + 1, v)
+                .unwrap();
         }
         table.into()
     }
@@ -194,7 +222,7 @@ impl<'gc, T: FromValue<'gc>, const N: usize> FromValue<'gc> for [T; N] {
         if let Value::Table(table) = value {
             let mut res: [Option<T>; N] = array::from_fn(|_| None);
             for i in 0..N {
-                res[i] = Some(table.get(ctx, i64::try_from(i).unwrap() + 1)?);
+                res[i] = Some(table.get(ctx, Integer::try_from(i).unwrap() + 1)?);
             }
             Ok(res.map(|r| r.unwrap()))
         } else {

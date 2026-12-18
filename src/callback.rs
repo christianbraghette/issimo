@@ -1,4 +1,4 @@
-use std::{
+use core::{
     fmt,
     hash::{Hash, Hasher},
     pin::Pin,
@@ -14,6 +14,12 @@ use crate::{Context, Error, Execution, Function, Stack, Thread};
 #[derive(Collect)]
 #[collect(no_drop)]
 pub enum CallbackReturn<'gc> {
+    /// There is not enough memory. Collect all garbage, and then call this callback again.
+    ///
+    /// The callback must not have had any effect, and all of its arguments must still be in the
+    /// stack. If it has already been called again and there is still not enough memory, then this
+    /// raises an error instead.
+    Retry,
     /// Return all values in the stack to the caller.
     Return,
     /// Start polling the given [`Sequence`].
@@ -213,9 +219,7 @@ impl<'gc> Callback<'gc> {
 
 impl<'gc> fmt::Debug for Callback<'gc> {
     fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
-        fmt.debug_tuple("Callback")
-            .field(&Gc::as_ptr(self.0))
-            .finish()
+        fmt.debug_tuple("Callback").field(&Gc::id(self.0)).finish()
     }
 }
 
@@ -229,7 +233,7 @@ impl<'gc> Eq for Callback<'gc> {}
 
 impl<'gc> Hash for Callback<'gc> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        Gc::as_ptr(self.0).hash(state)
+        Gc::id(self.0).hash(state)
     }
 }
 

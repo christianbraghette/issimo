@@ -1,12 +1,12 @@
-use std::pin::Pin;
+use core::pin::Pin;
 
 use gc_arena::Collect;
 
 use crate::{
     meta_ops::{self, MetaResult},
     table::NextValue,
-    BoxSequence, Callback, CallbackReturn, Context, Error, Execution, IntoValue, MetaMethod,
-    Sequence, SequencePoll, Stack, String, Table, TypeError, Value, Variadic,
+    BoxSequence, Callback, CallbackReturn, Context, Error, Execution, Integer, IntoValue,
+    MetaMethod, Number, Sequence, SequencePoll, Stack, String, Table, TypeError, Value, Variadic,
 };
 
 pub fn load_base<'gc>(ctx: Context<'gc>) {
@@ -27,7 +27,7 @@ pub fn load_base<'gc>(ctx: Context<'gc>) {
                 let prenumber = stack.consume::<Value>(ctx)?;
                 stack.replace(ctx, prenumber.to_numeric().unwrap_or(Value::Nil));
             } else {
-                let (value, base) = stack.consume::<(Value, i64)>(ctx)?;
+                let (value, base) = stack.consume::<(Value, Integer)>(ctx)?;
                 // Avoid implicitly converting value to a string
                 let s = match value {
                     Value::String(s) => s,
@@ -47,16 +47,16 @@ pub fn load_base<'gc>(ctx: Context<'gc>) {
                     .iter()
                     .map(|b| {
                         if b.is_ascii_digit() {
-                            Some((*b - b'0') as i64)
+                            Some((*b - b'0') as Integer)
                         } else if b.is_ascii_lowercase() {
-                            Some((*b - b'a') as i64 + 10)
+                            Some((*b - b'a') as Integer + 10)
                         } else if b.is_ascii_uppercase() {
-                            Some((*b - b'A') as i64 + 10)
+                            Some((*b - b'A') as Integer + 10)
                         } else {
                             None
                         }
                     })
-                    .try_fold(0i64, |acc, v| match v {
+                    .try_fold(0 as Integer, |acc, v| match v {
                         Some(v) if v < base => Some(acc.wrapping_mul(base).wrapping_add(v)),
                         _ => None,
                     })
@@ -154,7 +154,7 @@ pub fn load_base<'gc>(ctx: Context<'gc>) {
             }
 
             if matches!(ind, Value::String(s) if s == b"#") {
-                stack.replace(ctx, stack.len() as i64 - 1);
+                stack.replace(ctx, stack.len() as Integer - 1);
                 return Ok(CallbackReturn::Return);
             }
 
@@ -279,7 +279,7 @@ pub fn load_base<'gc>(ctx: Context<'gc>) {
     );
 
     let inext = Callback::from_fn(&ctx, |ctx, _, mut stack| {
-        let (table, index): (Value, Option<i64>) = stack.consume(ctx)?;
+        let (table, index): (Value, Option<Integer>) = stack.consume(ctx)?;
         let next_index = index.unwrap_or(0).wrapping_add(1);
         Ok(match meta_ops::index(ctx, table, next_index.into())? {
             MetaResult::Value(v) => {
@@ -291,7 +291,7 @@ pub fn load_base<'gc>(ctx: Context<'gc>) {
             MetaResult::Call(call) => {
                 #[derive(Collect)]
                 #[collect(require_static)]
-                struct INext(i64);
+                struct INext(Integer);
 
                 impl<'gc> Sequence<'gc> for INext {
                     fn poll(
@@ -329,7 +329,7 @@ pub fn load_base<'gc>(ctx: Context<'gc>) {
         Callback::from_fn(&ctx, move |ctx, _, mut stack| {
             match stack.consume::<Option<String>>(ctx)? {
                 Some(arg) if arg == "count" => {
-                    stack.into_back(ctx, ctx.metrics().total_allocation() as f64 / 1024.0);
+                    stack.into_back(ctx, ctx.metrics().total_allocation() as Number / 1024.0);
                 }
                 Some(_) => {
                     return Err("bad argument to 'collectgarbage'".into_value(ctx).into());

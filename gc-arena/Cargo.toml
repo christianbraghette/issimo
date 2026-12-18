@@ -1,0 +1,24 @@
+[package]
+name = "gc-arena"
+description = "safe, incremental, compacting garbage collected arenas"
+version = "0.5.3"
+authors = ["kyren <catherine@kyju.org>", "moulins", "Aaron Hill <aa1ronham@gmail.com>", "Christian Braghette <christian@braghette.com>"]
+edition = "2021"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/kyren/gc-arena"
+publish = false
+
+[features]
+default = ["std"]
+std = []
+allocator-api2 = ["dep:allocator-api2", "hashbrown?/allocator-api2"]
+
+[dependencies]
+allocator-api2 = { version = "0.2", optional = true, default-features = false, features = ["alloc"] }
+gc-arena-derive = { path = "./derive", version = "0.5.3"}
+hashbrown = { version = "0.14", optional = true, default-features = false }
+
+[dev-dependencies]
+rand = "0.8"
+trybuild = "1.0"

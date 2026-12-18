@@ -1,16 +1,20 @@
-use std::hash::{Hash, Hasher};
+use core::hash::{Hash, Hasher};
 
 use gc_arena::Collect;
 
-use crate::compiler::string_utils::{read_float, read_integer, trim_whitespace};
+use crate::{
+    compiler::string_utils::{read_float, read_integer, trim_whitespace},
+    num::{self, number_to_integer, Unsigned},
+    Integer, Number,
+};
 
 #[derive(Debug, Copy, Clone, Collect)]
 #[collect(no_drop)]
 pub enum Constant<S> {
     Nil,
     Boolean(bool),
-    Integer(i64),
-    Number(f64),
+    Integer(Integer),
+    Number(Number),
     String(S),
 }
 
@@ -69,25 +73,19 @@ impl<S: AsRef<[u8]>> Constant<S> {
     }
 
     /// Interprets Numbers, Integers, and Strings as a Number, if possible.
-    pub fn to_number(&self) -> Option<f64> {
+    pub fn to_number(&self) -> Option<Number> {
         match self.to_numeric() {
-            Some(Self::Integer(a)) => Some(a as f64),
+            Some(Self::Integer(a)) => Some(a as Number),
             Some(Self::Number(a)) => Some(a),
             _ => None,
         }
     }
 
     /// Interprets Numbers, Integers, and Strings as an Integer, if possible.
-    pub fn to_integer(&self) -> Option<i64> {
+    pub fn to_integer(&self) -> Option<Integer> {
         match self.to_numeric() {
             Some(Self::Integer(a)) => Some(a),
-            Some(Self::Number(a)) => {
-                if ((a as i64) as f64) == a {
-                    Some(a as i64)
-                } else {
-                    None
-                }
-            }
+            Some(Self::Number(a)) => number_to_integer(a),
             _ => None,
         }
     }
@@ -125,21 +123,9 @@ impl<S: AsRef<[u8]>> Constant<S> {
     pub fn floor_divide(&self, rhs: &Self) -> Option<Self> {
         match (self, rhs) {
             (&Self::Integer(a), &Self::Integer(b)) => {
-                if b == 0 {
-                    None
-                } else {
-                    // Wrapping version of std's div_floor
-                    let d = a.wrapping_div(b);
-                    let r = a.wrapping_rem(b);
-                    let d = if (r > 0 && b < 0) || (r < 0 && b > 0) {
-                        d - 1
-                    } else {
-                        d
-                    };
-                    Some(Self::Integer(d))
-                }
+                num::integer_floor_div(a, b).map(Self::Integer)
             }
-            (a, b) => Some(Self::Number((a.to_number()? / b.to_number()?).floor())),
+            (a, b) => Some(Self::Number(num::floor(a.to_number()? / b.to_number()?))),
         }
     }
 
@@ -147,23 +133,17 @@ impl<S: AsRef<[u8]>> Constant<S> {
     /// the remainder.
     pub fn modulo(&self, rhs: &Self) -> Option<Self> {
         match (self, rhs) {
-            (&Self::Integer(a), &Self::Integer(b)) => {
-                if b == 0 {
-                    None
-                } else {
-                    Some(Self::Integer(((a % b) + b) % b))
-                }
-            }
-            (a, b) => {
-                let (a, b) = (a.to_number()?, b.to_number()?);
-                Some(Self::Number(((a % b) + b) % b))
-            }
+            (&Self::Integer(a), &Self::Integer(b)) => num::integer_modulo(a, b).map(Self::Integer),
+            (a, b) => Some(Self::Number(num::number_modulo(
+                a.to_number()?,
+                b.to_number()?,
+            ))),
         }
     }
 
     /// This operation always returns a Number, even when called with Integer arguments.
     pub fn exponentiate(&self, rhs: &Self) -> Option<Self> {
-        Some(Self::Number(self.to_number()?.powf(rhs.to_number()?)))
+        Some(Self::Number(num::pow(self.to_number()?, rhs.to_number()?)))
     }
 
     pub fn negate(&self) -> Option<Self> {
@@ -208,9 +188,9 @@ impl<S: AsRef<[u8]>> Constant<S> {
         if rhs < 0 {
             return None;
         }
-        let lhs = self.to_integer()? as u64;
+        let lhs = self.to_integer()? as Unsigned;
         let rhs = rhs.try_into().ok().unwrap_or(u32::MAX);
-        Some(Self::Integer(lhs.checked_shr(rhs).unwrap_or(0) as i64))
+        Some(Self::Integer(lhs.checked_shr(rhs).unwrap_or(0) as Integer))
     }
 
     // Comparison operators
@@ -224,11 +204,11 @@ impl<S: AsRef<[u8]>> Constant<S> {
             (Self::Boolean(_), _) => false,
 
             (Self::Integer(a), Self::Integer(b)) => a == b,
-            (Self::Integer(a), Self::Number(b)) => *a as f64 == *b,
+            (Self::Integer(a), Self::Number(b)) => num::integer_eq_number(*a, *b),
             (Self::Integer(_), _) => false,
 
             (Self::Number(a), Self::Number(b)) => a == b,
-            (Self::Number(a), Self::Integer(b)) => *b as f64 == *a,
+            (Self::Number(a), Self::Integer(b)) => num::integer_eq_number(*b, *a),
             (Self::Number(_), _) => false,
 
             (Self::String(a), Self::String(b)) => a.as_ref() == b.as_ref(),
@@ -239,9 +219,9 @@ impl<S: AsRef<[u8]>> Constant<S> {
     pub fn less_than(&self, rhs: &Self) -> Option<bool> {
         Some(match (self, rhs) {
             (Self::Integer(a), Self::Integer(b)) => a < b,
-            (Self::Integer(a), Self::Number(b)) => (*a as f64) < *b,
+            (Self::Integer(a), Self::Number(b)) => num::integer_lt_number(*a, *b),
             (Self::Number(a), Self::Number(b)) => a < b,
-            (Self::Number(a), Self::Integer(b)) => *a < *b as f64,
+            (Self::Number(a), Self::Integer(b)) => num::number_lt_integer(*a, *b),
             (Self::String(a), Self::String(b)) => a.as_ref() < b.as_ref(),
             _ => return None,
         })
@@ -250,9 +230,9 @@ impl<S: AsRef<[u8]>> Constant<S> {
     pub fn less_equal(&self, rhs: &Self) -> Option<bool> {
         Some(match (self, rhs) {
             (Self::Integer(a), Self::Integer(b)) => a <= b,
-            (Self::Integer(a), Self::Number(b)) => (*a as f64) <= *b,
+            (Self::Integer(a), Self::Number(b)) => num::integer_le_number(*a, *b),
             (Self::Number(a), Self::Number(b)) => a <= b,
-            (Self::Number(a), Self::Integer(b)) => *a <= *b as f64,
+            (Self::Number(a), Self::Integer(b)) => num::number_le_integer(*a, *b),
             (Self::String(a), Self::String(b)) => a.as_ref() <= b.as_ref(),
             _ => return None,
         })

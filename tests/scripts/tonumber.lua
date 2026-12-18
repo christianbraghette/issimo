@@ -48,16 +48,16 @@ do
     assert(roundtrips(math.maxinteger))
     assert(roundtrips(math.mininteger))
 
-    assert(tonumber("-9223372036854775808") == -9223372036854775807 - 1)
+    assert(tonumber("-2147483648") == -2147483647 - 1)
     -- Use integer wrapping to check that it returned an integer
-    assert(tonumber("-9223372036854775808") - 1 == math.maxinteger)
+    assert(tonumber("-2147483648") - 1 == math.maxinteger)
 
     -- Value too large, converted to float
-    assert(tostring(tonumber("-9223372036854775809")) ~= "-9223372036854775809")
+    assert(tostring(tonumber("-2147483909")) ~= "-2147483909")
 
-    assert(tonumber("8000000000000000", 16) == math.mininteger)
-    assert(tonumber("-8000000000000000", 16) == math.mininteger)
+    assert(tonumber("80000000", 16) == math.mininteger)
+    assert(tonumber("-80000000", 16) == math.mininteger)
     -- Use integer wrapping to check that it returned an integer
-    assert(tonumber("8000000000000000", 16) - 1 == math.maxinteger)
-    assert(tonumber("-8000000000000000", 16) - 1 == math.maxinteger)
+    assert(tonumber("80000000", 16) - 1 == math.maxinteger)
+    assert(tonumber("-80000000", 16) - 1 == math.maxinteger)
 end

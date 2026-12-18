@@ -1,3 +1,25 @@
+## Unreleased
+- Support `no_std`, with a default `std` feature
+- **Breaking** - Use 32-bit integers and floats
+- **Breaking** - Use a compacting garbage collector, `RawTable` methods which can allocate now
+  require a `&Mutation`
+- **Breaking** - `String::from_buffer` is replaced by `String::build`, only strings up to 40 bytes are
+  interned
+- Running out of memory is now a Lua error. Add `Lua::set_memory_limit`, `Lua::load`,
+  `CallbackReturn::Retry`, and methods that can return a `MemoryError`
+- **Breaking** - `Table::set` and `Table::set_raw` return a `TableError`
+- `__index` and `__newindex` chains of tables are followed without allocating memory
+- Limit the nesting of source code by the stack space that is required to compile it, including long
+  chains of operators, which had no limit before. Add `Lua::set_max_nesting`
+- **Breaking** - Add a `max_nesting` parameter to `compiler::parse_chunk`, rename
+  `ParseErrorKind::RecursionLimit` to `NestingLimit`
+- Fix panics and an endless loop in the compiler when a function uses all 256 registers
+- Add `Lua::load_print`, `Lua::set_gc_pacing` and `Lua::reserved_memory`
+- Hexadecimal integers wrap around, as in PUC-Rio Lua
+- Fix incorrect comparisons between large integers and floats, `%` overflows, and `math.floor` /
+  `math.ceil` of large integers
+- `table.unpack` is limited to 1000000 values
+
 ## [0.3.3]
 * Bugfix to not reset live threads held in upvalues of dead threads.
 

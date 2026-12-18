@@ -2,6 +2,7 @@ mod executor;
 mod thread;
 mod vm;
 
+use gc_arena::metrics::MemoryError;
 use thiserror::Error;
 
 use crate::meta_ops::{MetaCallError, MetaOperatorError};
@@ -34,4 +35,15 @@ pub enum VMError {
     BadForLoop(&'static str, &'static str, &'static str),
     #[error("Invalid types in for loop; expected numbers, found {0} and {1}")]
     BadForLoopPrep(&'static str, &'static str),
+    #[error("not enough memory")]
+    OutOfMemory(#[from] MemoryError),
+}
+
+impl VMError {
+    pub fn is_out_of_memory(&self) -> bool {
+        matches!(
+            self,
+            VMError::OutOfMemory(_) | VMError::OperatorError(MetaOperatorError::OutOfMemory(_))
+        )
+    }
 }

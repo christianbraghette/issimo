@@ -1,11 +1,15 @@
-use std::{
+use alloc::vec::Vec;
+use core::{
     iter,
     ops::{Bound, Index, IndexMut, RangeBounds},
     slice::{self, SliceIndex},
 };
 
 use allocator_api2::vec;
-use gc_arena::allocator_api::MetricsAlloc;
+use gc_arena::{
+    allocator_api::{self, MetricsAlloc},
+    metrics::MemoryError,
+};
 
 use crate::{Context, FromMultiValue, FromValue, IntoMultiValue, IntoValue, TypeError, Value};
 
@@ -100,6 +104,13 @@ impl<'gc, 'a> Stack<'gc, 'a> {
 
     pub fn reserve(&mut self, additional: usize) {
         self.values.reserve(additional);
+    }
+
+    /// Like [`Stack::reserve`], but returns an error if there is not enough memory.
+    ///
+    /// Callbacks which push a large number of values should call this first.
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), MemoryError> {
+        allocator_api::try_reserve(self.values, additional)
     }
 
     pub fn capacity(&self) -> usize {

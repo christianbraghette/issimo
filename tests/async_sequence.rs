@@ -50,7 +50,7 @@ fn async_sequence_works() -> Result<(), ExternError> {
         Ok(ctx.stash(Executor::start(ctx, closure.into(), ())))
     })?;
 
-    let v = lua.execute::<Variadic<Vec<i64>>>(&executor)?;
+    let v = lua.execute::<Variadic<Vec<i32>>>(&executor)?;
 
     assert_eq!(&v.0, &[6, 7, 4, 5, 1, 2, 3]);
 
