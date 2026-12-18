@@ -113,12 +113,12 @@ pub fn load_table<'gc>(ctx: Context<'gc>) {
 
     table.set_field(ctx, "insert", Callback::from_fn(&ctx, table_insert_impl));
 
-    let data = include_str!("table/sort.lua");
-    let func = Closure::load(ctx, Some("table/sort.lua"), data.as_bytes()).unwrap();
+    // These are created with `piccolo-luac` (there is a test that checks it), so that the compiler is not
+    // needed to load them.
+    let func = Closure::load_bytecode(ctx, crate::include_bytecode!("table/sort.luac")).unwrap();
     table.set_field(ctx, "sort", func);
 
-    let data = include_str!("table/move.lua");
-    let func = Closure::load(ctx, Some("table/move.lua"), data.as_bytes()).unwrap();
+    let func = Closure::load_bytecode(ctx, crate::include_bytecode!("table/move.luac")).unwrap();
     table.set_field(ctx, "move", func);
 
     ctx.set_global("table", table);
@@ -285,9 +285,14 @@ fn table_remove_impl<'gc>(
                     // table[i] = table[i + 1]
                     index_set_helper(&mut seq, &table, i, value, 1).await?;
 
-                    seq.enter(|_, _, mut exec, _| {
+                    let should_continue = seq.enter(|_, _, mut exec, _| {
                         exec.fuel().consume(FUEL_PER_SHIFTED_ITEM as i32);
+                        exec.fuel().should_continue()
                     });
+                    if !should_continue {
+                        // `__len` can return anything, so this may take a very long time.
+                        seq.pending().await;
+                    }
                 }
 
                 let nil = seq.enter(|ctx, locals, _, _| locals.stash(&ctx, Value::Nil));
@@ -443,9 +448,14 @@ fn table_insert_impl<'gc>(
                     // table[i] = table[i - 1]
                     index_set_helper(&mut seq, &table, i, value, 0).await?;
 
-                    seq.enter(|_, _, mut exec, _| {
+                    let should_continue = seq.enter(|_, _, mut exec, _| {
                         exec.fuel().consume(FUEL_PER_SHIFTED_ITEM as i32);
+                        exec.fuel().should_continue()
                     });
+                    if !should_continue {
+                        // `__len` can return anything, so this may take a very long time.
+                        seq.pending().await;
+                    }
                 }
             }
 

@@ -1,11 +1,11 @@
-use crate::{Integer, Number};
+use crate::{types::LineNumber, Integer, Number};
 use alloc::{borrow::ToOwned, boxed::Box, format, string::String, vec, vec::Vec};
 use core::{fmt, ops};
 
 use thiserror::Error;
 
 use super::{
-    lexer::{LexError, Lexer, LineNumber, Token},
+    lexer::{LexError, Lexer, Token},
     StringInterner,
 };
 

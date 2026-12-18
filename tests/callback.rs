@@ -1,3 +1,5 @@
+#![cfg(feature = "compiler")]
+
 use std::pin::Pin;
 
 use gc_arena::Collect;

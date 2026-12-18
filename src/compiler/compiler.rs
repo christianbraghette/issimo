@@ -1,5 +1,5 @@
 use alloc::{boxed::Box, collections::VecDeque, vec, vec::Vec};
-use core::{fmt, iter, mem};
+use core::{iter, mem};
 
 use gc_arena::Collect;
 use hashbrown::hash_map;
@@ -9,14 +9,13 @@ use crate::{
     constant::IdenticalConstant,
     opcode::{OpCode, Operation, RCIndex},
     types::{
-        ConstantIndex16, ConstantIndex8, Opt254, PrototypeIndex, RegisterIndex, UpValueDescriptor,
-        UpValueIndex, VarCount,
+        ConstantIndex16, ConstantIndex8, FunctionRef, LineNumber, OpCodeLine, Opt254,
+        PrototypeIndex, RegisterIndex, UpValueDescriptor, UpValueIndex, VarCount,
     },
     Constant,
 };
 
 use super::{
-    lexer::LineNumber,
     operators::{
         categorize_binop, comparison_binop_const_fold, comparison_binop_operation,
         simple_binop_const_fold, simple_binop_operation, unop_const_fold, unop_operation,
@@ -69,42 +68,6 @@ pub struct CompileError {
     pub line_number: LineNumber,
 }
 
-#[derive(Debug, Copy, Clone, Collect)]
-#[collect(no_drop)]
-pub enum FunctionRef<S> {
-    Named(S, LineNumber),
-    Expression(LineNumber),
-    Chunk,
-}
-
-impl<S: fmt::Display> fmt::Display for FunctionRef<S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            FunctionRef::Named(name, line) => write!(f, "<function '{name}' at line {line}>"),
-            FunctionRef::Expression(line) => write!(f, "<function at line {line}>"),
-            FunctionRef::Chunk => write!(f, "<chunk>"),
-        }
-    }
-}
-
-impl<S> FunctionRef<S> {
-    pub fn as_string_ref(&self) -> FunctionRef<&S> {
-        match self {
-            Self::Named(name, ln) => FunctionRef::Named(name, *ln),
-            Self::Expression(ln) => FunctionRef::Expression(*ln),
-            Self::Chunk => FunctionRef::Chunk,
-        }
-    }
-
-    pub fn map_strings<S2>(self, f: impl Fn(S) -> S2) -> FunctionRef<S2> {
-        match self {
-            Self::Named(name, ln) => FunctionRef::Named(f(name), ln),
-            Self::Expression(ln) => FunctionRef::Expression(ln),
-            Self::Chunk => FunctionRef::Chunk,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Collect)]
 #[collect(no_drop)]
 pub struct CompiledPrototype<S> {
@@ -117,7 +80,7 @@ pub struct CompiledPrototype<S> {
     /// Maps OpCodes to source code line numbers.
     ///
     /// Stored in sorted opcode index order with redundant entries removed.
-    pub opcode_line_numbers: Vec<(usize, LineNumber)>,
+    pub opcode_line_numbers: Vec<OpCodeLine>,
     pub upvalues: Vec<UpValueDescriptor>,
     pub prototypes: Vec<Box<CompiledPrototype<S>>>,
 }
@@ -2585,7 +2548,13 @@ impl<S: Clone> CompilerFunction<S> {
                 .copied()
                 .map(OpCode::encode)
                 .collect(),
-            opcode_line_numbers: operation_lines,
+            opcode_line_numbers: operation_lines
+                .into_iter()
+                .map(|(opcode, line_number)| OpCodeLine {
+                    opcode: opcode as u32,
+                    line_number,
+                })
+                .collect(),
             upvalues: self.upvalues.iter().map(|(_, d)| *d).collect(),
             prototypes: self.functions.into_iter().map(|f| Box::new(f)).collect(),
         })

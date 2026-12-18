@@ -1,3 +1,5 @@
+#![cfg(feature = "compiler")]
+
 use std::{
     fs::{read, read_dir},
     io::{stdout, Write},

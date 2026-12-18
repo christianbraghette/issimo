@@ -1,17 +1,18 @@
-use crate::{Integer, Number};
+use crate::{types::LineNumber, Integer, Number};
 use alloc::vec::Vec;
 use core::{char, fmt};
 
-use gc_arena::Collect;
 use thiserror::Error;
 
-use crate::compiler::string_utils::{
+use crate::string_utils::{
     from_digit, from_hex_digit, is_hex_digit, is_space, read_dec_float, read_dec_integer,
     read_hex_float, read_hex_integer, ALERT_BEEP, BACKSPACE,
 };
 
 use super::{
-    string_utils::{debug_utf8_lossy, is_alpha, is_digit, is_newline, FORM_FEED, VERTICAL_TAB},
+    super::string_utils::{
+        debug_utf8_lossy, is_alpha, is_digit, is_newline, FORM_FEED, VERTICAL_TAB,
+    },
     StringInterner,
 };
 
@@ -241,17 +242,6 @@ pub enum LexError {
     UnfinishedLongString,
     #[error("malformed number")]
     BadNumber,
-}
-
-/// A 0-indexed line number of the current source input.
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Collect)]
-#[collect(require_static)]
-pub struct LineNumber(pub u32);
-
-impl fmt::Display for LineNumber {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", u128::from(self.0) + 1)
-    }
 }
 
 pub struct Lexer<'a, S> {

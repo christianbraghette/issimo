@@ -1,3 +1,5 @@
+#![cfg(feature = "compiler")]
+
 use piccolo::{Callback, CallbackReturn, Closure, Executor, ExecutorMode, ExternError, Fuel, Lua};
 
 #[test]
@@ -26,5 +28,26 @@ fn test_interrupt() -> Result<(), ExternError> {
         assert!(executor.mode() == ExecutorMode::Normal)
     });
 
+    Ok(())
+}
+
+/// These would take minutes, but every step must still be short.
+#[test]
+fn slow_table_functions() -> Result<(), ExternError> {
+    for call in ["table.insert(t, 1, 5)", "table.remove(t, 1)"] {
+        let mut lua = Lua::core();
+        let source = format!(
+            "local t = setmetatable({{ 1, 2, 3 }}, {{ __len = function() return math.maxinteger - 1 end }}) {call}"
+        );
+        let closure = lua.load(None, source.as_bytes())?;
+        let executor =
+            lua.enter(|ctx| ctx.stash(Executor::start(ctx, ctx.fetch(&closure).into(), ())));
+        for _ in 0..100 {
+            let mut fuel = Fuel::with(1000);
+            assert!(!lua
+                .enter(|ctx| ctx.fetch(&executor).step(ctx, &mut fuel))
+                .unwrap());
+        }
+    }
     Ok(())
 }

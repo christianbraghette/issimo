@@ -69,6 +69,15 @@ impl Opt254 {
         Opt254::new(None)
     }
 
+    /// 255 is `None`, anything else is `Some`.
+    pub fn from_raw(v: u8) -> Opt254 {
+        Opt254(v)
+    }
+
+    pub fn into_raw(self) -> u8 {
+        self.0
+    }
+
     pub fn is_some(self) -> bool {
         self.to_u8().is_some()
     }
@@ -115,11 +124,77 @@ impl VarCount {
         Opt254::try_some(constant).map(VarCount)
     }
 
+    /// 255 is "variable", anything else is a constant.
+    pub fn from_u8(v: u8) -> VarCount {
+        VarCount(Opt254(v))
+    }
+
+    pub fn into_u8(self) -> u8 {
+        self.0 .0
+    }
+
     pub fn is_variable(self) -> bool {
         self.0.is_none()
     }
 
     pub fn to_constant(self) -> Option<u8> {
         self.0.to_u8()
+    }
+}
+
+/// A 0-indexed line number of the current source input.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Collect)]
+#[collect(require_static)]
+#[repr(transparent)]
+pub struct LineNumber(pub u32);
+
+impl fmt::Display for LineNumber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", u128::from(self.0) + 1)
+    }
+}
+
+/// The source line of an opcode and all of the following ones, up to the next `OpCodeLine`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Collect)]
+#[collect(require_static)]
+#[repr(C)]
+pub struct OpCodeLine {
+    pub opcode: u32,
+    pub line_number: LineNumber,
+}
+
+#[derive(Debug, Copy, Clone, Collect)]
+#[collect(no_drop)]
+pub enum FunctionRef<S> {
+    Named(S, LineNumber),
+    Expression(LineNumber),
+    Chunk,
+}
+
+impl<S: fmt::Display> fmt::Display for FunctionRef<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FunctionRef::Named(name, line) => write!(f, "<function '{name}' at line {line}>"),
+            FunctionRef::Expression(line) => write!(f, "<function at line {line}>"),
+            FunctionRef::Chunk => write!(f, "<chunk>"),
+        }
+    }
+}
+
+impl<S> FunctionRef<S> {
+    pub fn as_string_ref(&self) -> FunctionRef<&S> {
+        match self {
+            Self::Named(name, ln) => FunctionRef::Named(name, *ln),
+            Self::Expression(ln) => FunctionRef::Expression(*ln),
+            Self::Chunk => FunctionRef::Chunk,
+        }
+    }
+
+    pub fn map_strings<S2>(self, f: impl Fn(S) -> S2) -> FunctionRef<S2> {
+        match self {
+            Self::Named(name, ln) => FunctionRef::Named(f(name), ln),
+            Self::Expression(ln) => FunctionRef::Expression(ln),
+            Self::Chunk => FunctionRef::Chunk,
+        }
     }
 }

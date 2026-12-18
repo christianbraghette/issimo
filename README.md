@@ -37,7 +37,48 @@ This version is made for microcontrollers (mainly the ESP32) and other systems w
     Empty chunks of memory are given back to the global allocator.
   * Tables, strings, closures, and bytecode are all stored in the compacting heap.
 
-Things to know when using it on a microcontroller:
+### Running precompiled scripts from flash memory
+
+Scripts can be compiled on a computer, so that the firmware does not need the compiler. This saves about
+75KB of flash memory, and all of the RAM and stack space that is required for compiling. Opcodes, line
+numbers, and strings are used directly from flash, only constants and function headers are copied to RAM.
+
+In `Cargo.toml` of the firmware:
+
+```toml
+[dependencies]
+piccolo = { path = "..", default-features = false }
+
+[build-dependencies]
+piccolo-luac = { path = "../luac" }
+```
+
+In `build.rs`:
+
+```rust,ignore
+fn main() {
+    piccolo_luac::build("src/main.lua");
+}
+```
+
+In the firmware:
+
+```rust,ignore
+static MAIN: &[u8] = piccolo::include_bytecode!(concat!(env!("OUT_DIR"), "/main.luac"));
+
+let closure = lua.load_bytecode(MAIN)?;
+```
+
+Scripts can also be compiled with the command line tool, `cargo run -p piccolo-luac -- main.lua`, and then
+be written to a separate partition. `Lua::load_bytecode` accepts any `&'static [u8]` aligned to 4 bytes.
+
+Bytecode is verified every time it is loaded. Corrupted, incomplete, or malicious files are an error, and
+can't cause a panic. It has to be compiled again when the version of the format changes.
+
+If nothing can change the bytecode after it has been installed, it is enough to verify it once. Call
+`Bytecode::verify` after writing it to flash, and then always use `Lua::load_verified_bytecode`.
+
+### Things to know when using it on a microcontroller
 
   * When there is not enough memory, the current operation is repeated after a full garbage collection.
     If that does not help it raises the error `"not enough memory"`, which can be caught by `pcall`.
@@ -46,7 +87,7 @@ Things to know when using it on a microcontroller:
   * Rust code can still run out of memory, if it uses methods that can't return an error. Callbacks
     should use `Context::try_build_string`, `Stack::try_reserve`, and `Table::set` for large amounts
     of data, and can return `CallbackReturn::Retry` to be called again after collecting garbage.
-  * Compiling needs a lot of memory for a short time: 168 bytes per token of source code have to be
+  * Compiling on the device needs a lot of memory for a short time: 168 bytes per token of source code have to be
     available. Load large scripts first, with `Lua::load`, and in separate parts.
   * Compiling also uses the native stack, on an ESP32 about 4KB and up to 720 bytes for each level of
     nesting in the source code. `Lua::set_max_nesting` sets the maximum, scripts beyond it fail to load

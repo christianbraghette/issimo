@@ -7,6 +7,7 @@ use gc_arena::{
 };
 
 use crate::{
+    bytecode::BytecodeError,
     finalizers::Finalizers,
     stash::{Fetchable, Stashable},
     stdlib::{load_base, load_coroutine, load_math, load_string, load_table},
@@ -161,6 +162,7 @@ impl<'gc> Context<'gc> {
     }
 
     /// The value set by [`Lua::set_max_nesting`].
+    #[cfg(feature = "compiler")]
     pub fn max_nesting(self) -> usize {
         self.state.max_nesting.get()
     }
@@ -283,6 +285,7 @@ impl Lua {
     /// On an ESP32, with optimizations, compiling requires about 4KB of stack space, and up to 720
     /// additional bytes for each level. The default is 64, which needs at most 50KB. Use a lower value for
     /// a task with a smaller stack.
+    #[cfg(feature = "compiler")]
     pub fn set_max_nesting(&mut self, max_nesting: usize) {
         self.arena
             .mutate(|_, state| state.max_nesting.set(max_nesting));
@@ -399,17 +402,60 @@ impl Lua {
     ///
     /// This is equivalent to [`Closure::load`], except that if there is not enough memory to compile the
     /// script then it tries again after collecting all garbage.
+    #[cfg(feature = "compiler")]
     pub fn load(
         &mut self,
         name: Option<&str>,
         source: &[u8],
     ) -> Result<StashedClosure, ExternError> {
-        let mut load = || {
-            self.try_enter(|ctx| {
-                let closure = Closure::load(ctx, name, source)?;
-                Ok(ctx.stash(closure))
+        self.load_with(|ctx| Ok(Closure::load(ctx, name, source)?))
+    }
+
+    /// Load precompiled code into a closure that uses the global environment.
+    ///
+    /// The bytecode must be aligned to 4 bytes. Normally it is included in the firmware with
+    /// [`include_bytecode!`](crate::include_bytecode), but it can also be in any other part of the flash
+    /// memory that is mapped into the address space. Opcodes, line numbers, and strings are used in place,
+    /// so it must not be changed for as long as the program runs.
+    ///
+    /// All of it is [verified](crate::bytecode::Bytecode::verify) before using it. If there is not enough
+    /// memory to load it then this tries again after collecting all garbage.
+    pub fn load_bytecode(
+        &mut self,
+        bytecode: &'static [u8],
+    ) -> Result<StashedClosure, ExternError> {
+        self.load_bytecode_with(|ctx| Closure::load_bytecode(ctx, bytecode))
+    }
+
+    /// Like [`Lua::load_bytecode`], but for bytecode that has already been verified.
+    ///
+    /// Use this if it is stored where nothing else can change it, after calling
+    /// [`Bytecode::verify`](crate::bytecode::Bytecode::verify) once when installing it. It can panic
+    /// otherwise, see [`Bytecode::assume_verified`](crate::bytecode::Bytecode::assume_verified).
+    pub fn load_verified_bytecode(
+        &mut self,
+        bytecode: &'static [u8],
+    ) -> Result<StashedClosure, ExternError> {
+        self.load_bytecode_with(|ctx| Closure::load_verified_bytecode(ctx, bytecode))
+    }
+
+    fn load_bytecode_with(
+        &mut self,
+        load: impl for<'gc> Fn(Context<'gc>) -> Result<Closure<'gc>, BytecodeError>,
+    ) -> Result<StashedClosure, ExternError> {
+        self.load_with(|ctx| {
+            load(ctx).map_err(|err| match err {
+                BytecodeError::OutOfMemory(err) => err.into(),
+                err => err.into(),
             })
-        };
+        })
+    }
+
+    fn load_with(
+        &mut self,
+        load: impl for<'gc> Fn(Context<'gc>) -> Result<Closure<'gc>, Error<'gc>>,
+    ) -> Result<StashedClosure, ExternError> {
+        let mut load = || self.try_enter(|ctx| load(ctx).map(|closure| ctx.stash(closure)));
         match load() {
             // `Lua::enter` has already collected garbage because of this error.
             Err(ExternError::Runtime(err)) if err.is_out_of_memory() => load(),
@@ -505,7 +551,8 @@ async fn yield_now() {
     .await
 }
 
-const DEFAULT_MAX_NESTING: usize = 64;
+#[cfg(feature = "compiler")]
+pub(crate) const DEFAULT_MAX_NESTING: usize = 64;
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 enum MemoryState {
@@ -525,6 +572,7 @@ struct State<'gc> {
     finalizers: Finalizers<'gc>,
     memory_state: Gc<'gc, Cell<MemoryState>>,
     memory_error: Gc<'gc, RuntimeError>,
+    #[cfg(feature = "compiler")]
     max_nesting: Gc<'gc, Cell<usize>>,
 }
 
@@ -540,6 +588,7 @@ impl<'gc> State<'gc> {
             finalizers: Finalizers::new(mc),
             memory_state: Gc::new_static(mc, Cell::new(MemoryState::Normal)),
             memory_error: Gc::new(mc, RuntimeError::new(mc.metrics().out_of_memory())),
+            #[cfg(feature = "compiler")]
             max_nesting: Gc::new_static(mc, Cell::new(DEFAULT_MAX_NESTING)),
         }
     }

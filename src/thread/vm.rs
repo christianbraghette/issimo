@@ -1,7 +1,7 @@
 use crate::{
     meta_ops::{self, ConcatMetaResult, MetaResult},
     num::{integer_le_number, number_le_integer},
-    opcode::{Operation, RCIndex},
+    opcode::{OpCode, Operation, RCIndex},
     table::RawTable,
     thread::thread::MetaReturn,
     types::{RegisterIndex, UpValueDescriptor, VarCount},
@@ -29,6 +29,7 @@ pub(super) fn run_vm<'gc>(
     let current_upvalues = current_function.upvalues();
     let mut registers = lua_frame.registers();
     let mut instructions_run = 0;
+    let opcodes: &[OpCode] = &current_prototype.opcodes;
 
     fn get_rc<'gc>(
         stack_frame: &[Value<'gc>],
@@ -42,7 +43,7 @@ pub(super) fn run_vm<'gc>(
     }
 
     loop {
-        let op = current_prototype.opcodes[*registers.pc].decode();
+        let op = opcodes[*registers.pc].decode();
         *registers.pc += 1;
 
         match op {
@@ -67,9 +68,8 @@ pub(super) fn run_vm<'gc>(
             }
 
             Operation::LoadNil { dest, count } => {
-                for i in dest.0..dest.0 + count {
-                    registers.stack_frame[i as usize] = Value::Nil;
-                }
+                let dest = dest.0 as usize;
+                registers.stack_frame[dest..dest + count as usize].fill(Value::Nil);
             }
 
             Operation::NewTable {
@@ -733,13 +733,7 @@ pub(super) fn run_vm<'gc>(
 }
 
 fn add_offset(pc: usize, offset: i16) -> usize {
-    if offset > 0 {
-        pc.checked_add(offset as usize).unwrap()
-    } else if offset < 0 {
-        pc.checked_sub(-offset as usize).unwrap()
-    } else {
-        pc
-    }
+    pc.checked_add_signed(offset as isize).unwrap()
 }
 
 fn raw_subtract<'gc>(lhs: Value<'gc>, rhs: Value<'gc>) -> Option<Value<'gc>> {

@@ -1,12 +1,16 @@
 use core::hash::{Hash, Hasher};
 
 use allocator_api2::vec;
-use gc_arena::{allocator_api::MetricsAlloc, lock::RefLock, Collect, Gc, Mutation};
+use gc_arena::{
+    allocator_api::{self, MetricsAlloc},
+    lock::RefLock,
+    Collect, Gc, Mutation,
+};
 use thiserror::Error;
 
 use crate::{
-    compiler::{FunctionRef, LineNumber},
     thread::BadThreadMode,
+    types::{FunctionRef, LineNumber},
     CallbackReturn, Context, Error, FromMultiValue, Fuel, Function, IntoMultiValue, SequencePoll,
     Stack, String, Thread, ThreadMode, Variadic,
 };
@@ -286,7 +290,10 @@ impl<'gc> Executor<'gc> {
                     bottom: usize,
                 ) {
                     let count = top_state.stack.len() - bottom;
-                    if thread.reserve_resume(&ctx, count).is_err() {
+                    if allocator_api::try_reserve(thread_stack, 1)
+                        .and_then(|_| thread.reserve_resume(&ctx, count))
+                        .is_err()
+                    {
                         top_state.stack.truncate(bottom);
                         top_state.frames.push(Frame::Error(ctx.memory_error()));
                     } else if let Err(err) =
@@ -747,10 +754,12 @@ impl<'gc, 'a> Execution<'gc, 'a> {
             current_function: proto.reference,
             current_line: match proto
                 .opcode_line_numbers
-                .binary_search_by_key(&call_opcode, |(opi, _)| *opi)
+                .binary_search_by_key(&call_opcode, |line| line.opcode as usize)
             {
-                Ok(i) => proto.opcode_line_numbers[i].1,
-                Err(i) => proto.opcode_line_numbers[i - 1].1,
+                Ok(i) => proto.opcode_line_numbers[i].line_number,
+                // There are no line numbers if they have been stripped from precompiled bytecode.
+                Err(0) => LineNumber(0),
+                Err(i) => proto.opcode_line_numbers[i - 1].line_number,
             },
         })
     }

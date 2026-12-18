@@ -3,8 +3,8 @@ use core::hash::{Hash, Hasher};
 use gc_arena::Collect;
 
 use crate::{
-    compiler::string_utils::{read_float, read_integer, trim_whitespace},
     num::{self, number_to_integer, Unsigned},
+    string_utils::{read_float, read_integer, trim_whitespace},
     Integer, Number,
 };
 

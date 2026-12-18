@@ -1,3 +1,5 @@
+use core::fmt;
+
 use gc_arena::Collect;
 
 use crate::types::{
@@ -285,1352 +287,464 @@ pub enum Operation {
     },
 }
 
-#[derive(Debug, Copy, Clone, Collect)]
+/// An [`Operation`] encoded as 32 bits.
+///
+/// From the lowest to the highest byte, this contains a tag for the type of operation and up to three
+/// operands. Some operations have a single 16 bit operand instead of the last two. For operands that are
+/// an [`RCIndex`], the two lowest bits of the tag contain whether the second or third operand is a
+/// constant.
+///
+/// This is a part of the [bytecode format](crate::bytecode), so [`crate::bytecode::VERSION`] must be
+/// changed whenever this is.
+#[derive(Copy, Clone, Eq, PartialEq, Collect)]
 #[collect(require_static)]
-pub struct OpCode(OpCodeRepr);
+#[repr(transparent)]
+pub struct OpCode(u32);
 
-impl OpCode {
-    pub fn encode(operation: Operation) -> Self {
-        Self(match operation {
-            Operation::Move { dest, source } => OpCodeRepr::Move { dest, source },
-            Operation::LoadConstant { dest, constant } => {
-                OpCodeRepr::LoadConstant { dest, constant }
-            }
-            Operation::LoadBool {
-                dest,
-                value,
-                skip_next,
-            } => OpCodeRepr::LoadBool {
-                dest,
-                value,
-                skip_next,
-            },
-            Operation::LoadNil { dest, count } => OpCodeRepr::LoadNil { dest, count },
-            Operation::NewTable {
-                dest,
-                array_size,
-                map_size,
-            } => OpCodeRepr::NewTable {
-                dest,
-                array_size,
-                map_size,
-            },
-            Operation::GetTable { dest, table, key } => match key {
-                RCIndex::Register(key) => OpCodeRepr::GetTableR { dest, table, key },
-                RCIndex::Constant(key) => OpCodeRepr::GetTableC { dest, table, key },
-            },
-            Operation::SetTable { table, key, value } => match (key, value) {
-                (RCIndex::Register(key), RCIndex::Register(value)) => {
-                    OpCodeRepr::SetTableRR { table, key, value }
-                }
-                (RCIndex::Register(key), RCIndex::Constant(value)) => {
-                    OpCodeRepr::SetTableRC { table, key, value }
-                }
-                (RCIndex::Constant(key), RCIndex::Register(value)) => {
-                    OpCodeRepr::SetTableCR { table, key, value }
-                }
-                (RCIndex::Constant(key), RCIndex::Constant(value)) => {
-                    OpCodeRepr::SetTableCC { table, key, value }
-                }
-            },
-            Operation::GetUpTable { dest, table, key } => match key {
-                RCIndex::Register(key) => OpCodeRepr::GetUpTableR { dest, table, key },
-                RCIndex::Constant(key) => OpCodeRepr::GetUpTableC { dest, table, key },
-            },
-            Operation::SetUpTable { table, key, value } => match (key, value) {
-                (RCIndex::Register(key), RCIndex::Register(value)) => {
-                    OpCodeRepr::SetUpTableRR { table, key, value }
-                }
-                (RCIndex::Register(key), RCIndex::Constant(value)) => {
-                    OpCodeRepr::SetUpTableRC { table, key, value }
-                }
-                (RCIndex::Constant(key), RCIndex::Register(value)) => {
-                    OpCodeRepr::SetUpTableCR { table, key, value }
-                }
-                (RCIndex::Constant(key), RCIndex::Constant(value)) => {
-                    OpCodeRepr::SetUpTableCC { table, key, value }
-                }
-            },
-            Operation::SetList { base, count } => OpCodeRepr::SetList { base, count },
-            Operation::Call {
-                func,
-                args,
-                returns,
-            } => OpCodeRepr::Call {
-                func,
-                args,
-                returns,
-            },
-            Operation::TailCall { func, args } => OpCodeRepr::TailCall { func, args },
-            Operation::Return { start, count } => OpCodeRepr::Return { start, count },
-            Operation::VarArgs { dest, count } => OpCodeRepr::VarArgs { dest, count },
-            Operation::Jump {
-                offset,
-                close_upvalues,
-            } => OpCodeRepr::Jump {
-                offset,
-                close_upvalues,
-            },
-            Operation::Test { value, is_true } => OpCodeRepr::Test { value, is_true },
-            Operation::TestSet {
-                dest,
-                value,
-                is_true,
-            } => OpCodeRepr::TestSet {
-                dest,
-                value,
-                is_true,
-            },
-            Operation::Closure { dest, proto } => OpCodeRepr::Closure { dest, proto },
-            Operation::NumericForPrep { base, jump } => OpCodeRepr::NumericForPrep { base, jump },
-            Operation::NumericForLoop { base, jump } => OpCodeRepr::NumericForLoop { base, jump },
-            Operation::GenericForCall { base, var_count } => {
-                OpCodeRepr::GenericForCall { base, var_count }
-            }
-            Operation::GenericForLoop { base, jump } => OpCodeRepr::GenericForLoop { base, jump },
-            Operation::Method { base, table, key } => match key {
-                RCIndex::Register(key) => OpCodeRepr::MethodR { base, table, key },
-                RCIndex::Constant(key) => OpCodeRepr::MethodC { base, table, key },
-            },
-            Operation::Concat {
-                dest,
-                source,
-                count,
-            } => OpCodeRepr::Concat {
-                dest,
-                source,
-                count,
-            },
-            Operation::GetUpValue { dest, source } => OpCodeRepr::GetUpValue { dest, source },
-            Operation::SetUpValue { dest, source } => OpCodeRepr::SetUpValue { dest, source },
-            Operation::Length { dest, source } => OpCodeRepr::Length { dest, source },
-            Operation::Eq {
-                skip_if,
-                left,
-                right,
-            } => match (left, right) {
-                (RCIndex::Register(left), RCIndex::Register(right)) => OpCodeRepr::EqRR {
-                    skip_if,
-                    left,
-                    right,
-                },
-                (RCIndex::Register(left), RCIndex::Constant(right)) => OpCodeRepr::EqRC {
-                    skip_if,
-                    left,
-                    right,
-                },
-                (RCIndex::Constant(left), RCIndex::Register(right)) => OpCodeRepr::EqCR {
-                    skip_if,
-                    left,
-                    right,
-                },
-                (RCIndex::Constant(left), RCIndex::Constant(right)) => OpCodeRepr::EqCC {
-                    skip_if,
-                    left,
-                    right,
-                },
-            },
-            Operation::Less {
-                skip_if,
-                left,
-                right,
-            } => match (left, right) {
-                (RCIndex::Register(left), RCIndex::Register(right)) => OpCodeRepr::LessRR {
-                    skip_if,
-                    left,
-                    right,
-                },
-                (RCIndex::Register(left), RCIndex::Constant(right)) => OpCodeRepr::LessRC {
-                    skip_if,
-                    left,
-                    right,
-                },
-                (RCIndex::Constant(left), RCIndex::Register(right)) => OpCodeRepr::LessCR {
-                    skip_if,
-                    left,
-                    right,
-                },
-                (RCIndex::Constant(left), RCIndex::Constant(right)) => OpCodeRepr::LessCC {
-                    skip_if,
-                    left,
-                    right,
-                },
-            },
-            Operation::LessEq {
-                skip_if,
-                left,
-                right,
-            } => match (left, right) {
-                (RCIndex::Register(left), RCIndex::Register(right)) => OpCodeRepr::LessEqRR {
-                    skip_if,
-                    left,
-                    right,
-                },
-                (RCIndex::Register(left), RCIndex::Constant(right)) => OpCodeRepr::LessEqRC {
-                    skip_if,
-                    left,
-                    right,
-                },
-                (RCIndex::Constant(left), RCIndex::Register(right)) => OpCodeRepr::LessEqCR {
-                    skip_if,
-                    left,
-                    right,
-                },
-                (RCIndex::Constant(left), RCIndex::Constant(right)) => OpCodeRepr::LessEqCC {
-                    skip_if,
-                    left,
-                    right,
-                },
-            },
-            Operation::Not { dest, source } => OpCodeRepr::Not { dest, source },
-            Operation::Minus { dest, source } => OpCodeRepr::Minus { dest, source },
-            Operation::Add { dest, left, right } => match (left, right) {
-                (RCIndex::Register(left), RCIndex::Register(right)) => {
-                    OpCodeRepr::AddRR { dest, left, right }
-                }
-                (RCIndex::Register(left), RCIndex::Constant(right)) => {
-                    OpCodeRepr::AddRC { dest, left, right }
-                }
-                (RCIndex::Constant(left), RCIndex::Register(right)) => {
-                    OpCodeRepr::AddCR { dest, left, right }
-                }
-                (RCIndex::Constant(left), RCIndex::Constant(right)) => {
-                    OpCodeRepr::AddCC { dest, left, right }
-                }
-            },
-            Operation::Sub { dest, left, right } => match (left, right) {
-                (RCIndex::Register(left), RCIndex::Register(right)) => {
-                    OpCodeRepr::SubRR { dest, left, right }
-                }
-                (RCIndex::Register(left), RCIndex::Constant(right)) => {
-                    OpCodeRepr::SubRC { dest, left, right }
-                }
-                (RCIndex::Constant(left), RCIndex::Register(right)) => {
-                    OpCodeRepr::SubCR { dest, left, right }
-                }
-                (RCIndex::Constant(left), RCIndex::Constant(right)) => {
-                    OpCodeRepr::SubCC { dest, left, right }
-                }
-            },
-            Operation::Mul { dest, left, right } => match (left, right) {
-                (RCIndex::Register(left), RCIndex::Register(right)) => {
-                    OpCodeRepr::MulRR { dest, left, right }
-                }
-                (RCIndex::Register(left), RCIndex::Constant(right)) => {
-                    OpCodeRepr::MulRC { dest, left, right }
-                }
-                (RCIndex::Constant(left), RCIndex::Register(right)) => {
-                    OpCodeRepr::MulCR { dest, left, right }
-                }
-                (RCIndex::Constant(left), RCIndex::Constant(right)) => {
-                    OpCodeRepr::MulCC { dest, left, right }
-                }
-            },
-            Operation::Div { dest, left, right } => match (left, right) {
-                (RCIndex::Register(left), RCIndex::Register(right)) => {
-                    OpCodeRepr::DivRR { dest, left, right }
-                }
-                (RCIndex::Register(left), RCIndex::Constant(right)) => {
-                    OpCodeRepr::DivRC { dest, left, right }
-                }
-                (RCIndex::Constant(left), RCIndex::Register(right)) => {
-                    OpCodeRepr::DivCR { dest, left, right }
-                }
-                (RCIndex::Constant(left), RCIndex::Constant(right)) => {
-                    OpCodeRepr::DivCC { dest, left, right }
-                }
-            },
-            Operation::IDiv { dest, left, right } => match (left, right) {
-                (RCIndex::Register(left), RCIndex::Register(right)) => {
-                    OpCodeRepr::IDivRR { dest, left, right }
-                }
-                (RCIndex::Register(left), RCIndex::Constant(right)) => {
-                    OpCodeRepr::IDivRC { dest, left, right }
-                }
-                (RCIndex::Constant(left), RCIndex::Register(right)) => {
-                    OpCodeRepr::IDivCR { dest, left, right }
-                }
-                (RCIndex::Constant(left), RCIndex::Constant(right)) => {
-                    OpCodeRepr::IDivCC { dest, left, right }
-                }
-            },
-            Operation::Mod { dest, left, right } => match (left, right) {
-                (RCIndex::Register(left), RCIndex::Register(right)) => {
-                    OpCodeRepr::ModRR { dest, left, right }
-                }
-                (RCIndex::Register(left), RCIndex::Constant(right)) => {
-                    OpCodeRepr::ModRC { dest, left, right }
-                }
-                (RCIndex::Constant(left), RCIndex::Register(right)) => {
-                    OpCodeRepr::ModCR { dest, left, right }
-                }
-                (RCIndex::Constant(left), RCIndex::Constant(right)) => {
-                    OpCodeRepr::ModCC { dest, left, right }
-                }
-            },
-            Operation::Pow { dest, left, right } => match (left, right) {
-                (RCIndex::Register(left), RCIndex::Register(right)) => {
-                    OpCodeRepr::PowRR { dest, left, right }
-                }
-                (RCIndex::Register(left), RCIndex::Constant(right)) => {
-                    OpCodeRepr::PowRC { dest, left, right }
-                }
-                (RCIndex::Constant(left), RCIndex::Register(right)) => {
-                    OpCodeRepr::PowCR { dest, left, right }
-                }
-                (RCIndex::Constant(left), RCIndex::Constant(right)) => {
-                    OpCodeRepr::PowCC { dest, left, right }
-                }
-            },
-            Operation::BitAnd { dest, left, right } => match (left, right) {
-                (RCIndex::Register(left), RCIndex::Register(right)) => {
-                    OpCodeRepr::BitAndRR { dest, left, right }
-                }
-                (RCIndex::Register(left), RCIndex::Constant(right)) => {
-                    OpCodeRepr::BitAndRC { dest, left, right }
-                }
-                (RCIndex::Constant(left), RCIndex::Register(right)) => {
-                    OpCodeRepr::BitAndCR { dest, left, right }
-                }
-                (RCIndex::Constant(left), RCIndex::Constant(right)) => {
-                    OpCodeRepr::BitAndCC { dest, left, right }
-                }
-            },
-            Operation::BitOr { dest, left, right } => match (left, right) {
-                (RCIndex::Register(left), RCIndex::Register(right)) => {
-                    OpCodeRepr::BitOrRR { dest, left, right }
-                }
-                (RCIndex::Register(left), RCIndex::Constant(right)) => {
-                    OpCodeRepr::BitOrRC { dest, left, right }
-                }
-                (RCIndex::Constant(left), RCIndex::Register(right)) => {
-                    OpCodeRepr::BitOrCR { dest, left, right }
-                }
-                (RCIndex::Constant(left), RCIndex::Constant(right)) => {
-                    OpCodeRepr::BitOrCC { dest, left, right }
-                }
-            },
-            Operation::BitXor { dest, left, right } => match (left, right) {
-                (RCIndex::Register(left), RCIndex::Register(right)) => {
-                    OpCodeRepr::BitXorRR { dest, left, right }
-                }
-                (RCIndex::Register(left), RCIndex::Constant(right)) => {
-                    OpCodeRepr::BitXorRC { dest, left, right }
-                }
-                (RCIndex::Constant(left), RCIndex::Register(right)) => {
-                    OpCodeRepr::BitXorCR { dest, left, right }
-                }
-                (RCIndex::Constant(left), RCIndex::Constant(right)) => {
-                    OpCodeRepr::BitXorCC { dest, left, right }
-                }
-            },
-            Operation::ShiftLeft { dest, left, right } => match (left, right) {
-                (RCIndex::Register(left), RCIndex::Register(right)) => {
-                    OpCodeRepr::ShiftLeftRR { dest, left, right }
-                }
-                (RCIndex::Register(left), RCIndex::Constant(right)) => {
-                    OpCodeRepr::ShiftLeftRC { dest, left, right }
-                }
-                (RCIndex::Constant(left), RCIndex::Register(right)) => {
-                    OpCodeRepr::ShiftLeftCR { dest, left, right }
-                }
-                (RCIndex::Constant(left), RCIndex::Constant(right)) => {
-                    OpCodeRepr::ShiftLeftCC { dest, left, right }
-                }
-            },
-            Operation::ShiftRight { dest, left, right } => match (left, right) {
-                (RCIndex::Register(left), RCIndex::Register(right)) => {
-                    OpCodeRepr::ShiftRightRR { dest, left, right }
-                }
-                (RCIndex::Register(left), RCIndex::Constant(right)) => {
-                    OpCodeRepr::ShiftRightRC { dest, left, right }
-                }
-                (RCIndex::Constant(left), RCIndex::Register(right)) => {
-                    OpCodeRepr::ShiftRightCR { dest, left, right }
-                }
-                (RCIndex::Constant(left), RCIndex::Constant(right)) => {
-                    OpCodeRepr::ShiftRightCC { dest, left, right }
-                }
-            },
-            Operation::BitNot { dest, source } => OpCodeRepr::BitNot { dest, source },
-        })
-    }
-
-    pub fn decode(self) -> Operation {
-        match self.0 {
-            OpCodeRepr::Move { dest, source } => Operation::Move { dest, source },
-            OpCodeRepr::LoadConstant { dest, constant } => {
-                Operation::LoadConstant { dest, constant }
-            }
-            OpCodeRepr::LoadBool {
-                dest,
-                value,
-                skip_next,
-            } => Operation::LoadBool {
-                dest,
-                value,
-                skip_next,
-            },
-            OpCodeRepr::LoadNil { dest, count } => Operation::LoadNil { dest, count },
-            OpCodeRepr::NewTable {
-                dest,
-                array_size,
-                map_size,
-            } => Operation::NewTable {
-                dest,
-                array_size,
-                map_size,
-            },
-            OpCodeRepr::GetTableR { dest, table, key } => Operation::GetTable {
-                dest,
-                table,
-                key: key.into(),
-            },
-            OpCodeRepr::GetTableC { dest, table, key } => Operation::GetTable {
-                dest,
-                table,
-                key: key.into(),
-            },
-            OpCodeRepr::SetTableRR { table, key, value } => Operation::SetTable {
-                table,
-                key: key.into(),
-                value: value.into(),
-            },
-            OpCodeRepr::SetTableRC { table, key, value } => Operation::SetTable {
-                table,
-                key: key.into(),
-                value: value.into(),
-            },
-            OpCodeRepr::SetTableCR { table, key, value } => Operation::SetTable {
-                table,
-                key: key.into(),
-                value: value.into(),
-            },
-            OpCodeRepr::SetTableCC { table, key, value } => Operation::SetTable {
-                table,
-                key: key.into(),
-                value: value.into(),
-            },
-            OpCodeRepr::GetUpTableR { dest, table, key } => Operation::GetUpTable {
-                dest,
-                table,
-                key: key.into(),
-            },
-            OpCodeRepr::GetUpTableC { dest, table, key } => Operation::GetUpTable {
-                dest,
-                table,
-                key: key.into(),
-            },
-            OpCodeRepr::SetUpTableRR { table, key, value } => Operation::SetUpTable {
-                table,
-                key: key.into(),
-                value: value.into(),
-            },
-            OpCodeRepr::SetUpTableRC { table, key, value } => Operation::SetUpTable {
-                table,
-                key: key.into(),
-                value: value.into(),
-            },
-            OpCodeRepr::SetUpTableCR { table, key, value } => Operation::SetUpTable {
-                table,
-                key: key.into(),
-                value: value.into(),
-            },
-            OpCodeRepr::SetUpTableCC { table, key, value } => Operation::SetUpTable {
-                table,
-                key: key.into(),
-                value: value.into(),
-            },
-            OpCodeRepr::SetList { base, count } => Operation::SetList { base, count },
-            OpCodeRepr::Call {
-                func,
-                args,
-                returns,
-            } => Operation::Call {
-                func,
-                args,
-                returns,
-            },
-            OpCodeRepr::TailCall { func, args } => Operation::TailCall { func, args },
-            OpCodeRepr::Return { start, count } => Operation::Return { start, count },
-            OpCodeRepr::VarArgs { dest, count } => Operation::VarArgs { dest, count },
-            OpCodeRepr::Jump {
-                offset,
-                close_upvalues,
-            } => Operation::Jump {
-                offset,
-                close_upvalues,
-            },
-            OpCodeRepr::Test { value, is_true } => Operation::Test { value, is_true },
-            OpCodeRepr::TestSet {
-                dest,
-                value,
-                is_true,
-            } => Operation::TestSet {
-                dest,
-                value,
-                is_true,
-            },
-            OpCodeRepr::Closure { dest, proto } => Operation::Closure { dest, proto },
-            OpCodeRepr::NumericForPrep { base, jump } => Operation::NumericForPrep { base, jump },
-            OpCodeRepr::NumericForLoop { base, jump } => Operation::NumericForLoop { base, jump },
-            OpCodeRepr::GenericForCall { base, var_count } => {
-                Operation::GenericForCall { base, var_count }
-            }
-            OpCodeRepr::GenericForLoop { base, jump } => Operation::GenericForLoop { base, jump },
-            OpCodeRepr::MethodR { base, table, key } => Operation::Method {
-                base,
-                table,
-                key: key.into(),
-            },
-            OpCodeRepr::MethodC { base, table, key } => Operation::Method {
-                base,
-                table,
-                key: key.into(),
-            },
-            OpCodeRepr::Concat {
-                dest,
-                source,
-                count,
-            } => Operation::Concat {
-                dest,
-                source,
-                count,
-            },
-            OpCodeRepr::GetUpValue { dest, source } => Operation::GetUpValue { dest, source },
-            OpCodeRepr::SetUpValue { dest, source } => Operation::SetUpValue { dest, source },
-            OpCodeRepr::Length { dest, source } => Operation::Length { dest, source },
-            OpCodeRepr::EqRR {
-                skip_if,
-                left,
-                right,
-            } => Operation::Eq {
-                skip_if,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::EqRC {
-                skip_if,
-                left,
-                right,
-            } => Operation::Eq {
-                skip_if,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::EqCR {
-                skip_if,
-                left,
-                right,
-            } => Operation::Eq {
-                skip_if,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::EqCC {
-                skip_if,
-                left,
-                right,
-            } => Operation::Eq {
-                skip_if,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::LessRR {
-                skip_if,
-                left,
-                right,
-            } => Operation::Less {
-                skip_if,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::LessRC {
-                skip_if,
-                left,
-                right,
-            } => Operation::Less {
-                skip_if,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::LessCR {
-                skip_if,
-                left,
-                right,
-            } => Operation::Less {
-                skip_if,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::LessCC {
-                skip_if,
-                left,
-                right,
-            } => Operation::Less {
-                skip_if,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::LessEqRR {
-                skip_if,
-                left,
-                right,
-            } => Operation::LessEq {
-                skip_if,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::LessEqRC {
-                skip_if,
-                left,
-                right,
-            } => Operation::LessEq {
-                skip_if,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::LessEqCR {
-                skip_if,
-                left,
-                right,
-            } => Operation::LessEq {
-                skip_if,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::LessEqCC {
-                skip_if,
-                left,
-                right,
-            } => Operation::LessEq {
-                skip_if,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::Not { dest, source } => Operation::Not { dest, source },
-            OpCodeRepr::Minus { dest, source } => Operation::Minus { dest, source },
-            OpCodeRepr::AddRR { dest, left, right } => Operation::Add {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::AddRC { dest, left, right } => Operation::Add {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::AddCR { dest, left, right } => Operation::Add {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::AddCC { dest, left, right } => Operation::Add {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::SubRR { dest, left, right } => Operation::Sub {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::SubRC { dest, left, right } => Operation::Sub {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::SubCR { dest, left, right } => Operation::Sub {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::SubCC { dest, left, right } => Operation::Sub {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::MulRR { dest, left, right } => Operation::Mul {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::MulRC { dest, left, right } => Operation::Mul {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::MulCR { dest, left, right } => Operation::Mul {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::MulCC { dest, left, right } => Operation::Mul {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::DivRR { dest, left, right } => Operation::Div {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::DivRC { dest, left, right } => Operation::Div {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::DivCR { dest, left, right } => Operation::Div {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::DivCC { dest, left, right } => Operation::Div {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::IDivRR { dest, left, right } => Operation::IDiv {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::IDivRC { dest, left, right } => Operation::IDiv {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::IDivCR { dest, left, right } => Operation::IDiv {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::IDivCC { dest, left, right } => Operation::IDiv {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::ModRR { dest, left, right } => Operation::Mod {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::ModRC { dest, left, right } => Operation::Mod {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::ModCR { dest, left, right } => Operation::Mod {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::ModCC { dest, left, right } => Operation::Mod {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::PowRR { dest, left, right } => Operation::Pow {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::PowRC { dest, left, right } => Operation::Pow {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::PowCR { dest, left, right } => Operation::Pow {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::PowCC { dest, left, right } => Operation::Pow {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::BitAndRR { dest, left, right } => Operation::BitAnd {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::BitAndRC { dest, left, right } => Operation::BitAnd {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::BitAndCR { dest, left, right } => Operation::BitAnd {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::BitAndCC { dest, left, right } => Operation::BitAnd {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::BitOrRR { dest, left, right } => Operation::BitOr {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::BitOrRC { dest, left, right } => Operation::BitOr {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::BitOrCR { dest, left, right } => Operation::BitOr {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::BitOrCC { dest, left, right } => Operation::BitOr {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::BitXorRR { dest, left, right } => Operation::BitXor {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::BitXorRC { dest, left, right } => Operation::BitXor {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::BitXorCR { dest, left, right } => Operation::BitXor {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::BitXorCC { dest, left, right } => Operation::BitXor {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::ShiftLeftRR { dest, left, right } => Operation::ShiftLeft {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::ShiftLeftRC { dest, left, right } => Operation::ShiftLeft {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::ShiftLeftCR { dest, left, right } => Operation::ShiftLeft {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::ShiftLeftCC { dest, left, right } => Operation::ShiftLeft {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::ShiftRightRR { dest, left, right } => Operation::ShiftRight {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::ShiftRightRC { dest, left, right } => Operation::ShiftRight {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::ShiftRightCR { dest, left, right } => Operation::ShiftRight {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::ShiftRightCC { dest, left, right } => Operation::ShiftRight {
-                dest,
-                left: left.into(),
-                right: right.into(),
-            },
-            OpCodeRepr::BitNot { dest, source } => Operation::BitNot { dest, source },
+impl fmt::Debug for OpCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.try_decode() {
+            Some(operation) => operation.fmt(f),
+            None => write!(f, "OpCode({:#010x})", self.0),
         }
     }
 }
 
-#[derive(Debug, Copy, Clone, Collect)]
-#[collect(require_static)]
-enum OpCodeRepr {
-    Move {
-        dest: RegisterIndex,
-        source: RegisterIndex,
-    },
-    LoadConstant {
-        dest: RegisterIndex,
-        constant: ConstantIndex16,
-    },
-    LoadBool {
-        dest: RegisterIndex,
-        value: bool,
-        skip_next: bool,
-    },
-    LoadNil {
-        dest: RegisterIndex,
-        count: u8,
-    },
-    NewTable {
-        dest: RegisterIndex,
-        array_size: u8,
-        map_size: u8,
-    },
-    GetTableR {
-        dest: RegisterIndex,
-        table: RegisterIndex,
-        key: RegisterIndex,
-    },
-    GetTableC {
-        dest: RegisterIndex,
-        table: RegisterIndex,
-        key: ConstantIndex8,
-    },
-    SetTableRR {
-        table: RegisterIndex,
-        key: RegisterIndex,
-        value: RegisterIndex,
-    },
-    SetTableRC {
-        table: RegisterIndex,
-        key: RegisterIndex,
-        value: ConstantIndex8,
-    },
-    SetTableCR {
-        table: RegisterIndex,
-        key: ConstantIndex8,
-        value: RegisterIndex,
-    },
-    SetTableCC {
-        table: RegisterIndex,
-        key: ConstantIndex8,
-        value: ConstantIndex8,
-    },
-    GetUpTableR {
-        dest: RegisterIndex,
-        table: UpValueIndex,
-        key: RegisterIndex,
-    },
-    GetUpTableC {
-        dest: RegisterIndex,
-        table: UpValueIndex,
-        key: ConstantIndex8,
-    },
-    SetUpTableRR {
-        table: UpValueIndex,
-        key: RegisterIndex,
-        value: RegisterIndex,
-    },
-    SetUpTableRC {
-        table: UpValueIndex,
-        key: RegisterIndex,
-        value: ConstantIndex8,
-    },
-    SetUpTableCR {
-        table: UpValueIndex,
-        key: ConstantIndex8,
-        value: RegisterIndex,
-    },
-    SetUpTableCC {
-        table: UpValueIndex,
-        key: ConstantIndex8,
-        value: ConstantIndex8,
-    },
-    SetList {
-        base: RegisterIndex,
-        count: VarCount,
-    },
-    Call {
-        func: RegisterIndex,
-        args: VarCount,
-        returns: VarCount,
-    },
-    TailCall {
-        func: RegisterIndex,
-        args: VarCount,
-    },
-    Return {
-        start: RegisterIndex,
-        count: VarCount,
-    },
-    VarArgs {
-        dest: RegisterIndex,
-        count: VarCount,
-    },
-    Jump {
-        offset: i16,
-        close_upvalues: Opt254,
-    },
-    Test {
-        value: RegisterIndex,
-        is_true: bool,
-    },
-    TestSet {
-        dest: RegisterIndex,
-        value: RegisterIndex,
-        is_true: bool,
-    },
-    Closure {
-        dest: RegisterIndex,
-        proto: PrototypeIndex,
-    },
-    NumericForPrep {
-        base: RegisterIndex,
-        jump: i16,
-    },
-    NumericForLoop {
-        base: RegisterIndex,
-        jump: i16,
-    },
-    GenericForCall {
-        base: RegisterIndex,
-        var_count: u8,
-    },
-    GenericForLoop {
-        base: RegisterIndex,
-        jump: i16,
-    },
-    MethodR {
-        base: RegisterIndex,
-        table: RegisterIndex,
-        key: RegisterIndex,
-    },
-    MethodC {
-        base: RegisterIndex,
-        table: RegisterIndex,
-        key: ConstantIndex8,
-    },
-    Concat {
-        dest: RegisterIndex,
-        source: RegisterIndex,
-        count: u8,
-    },
-    GetUpValue {
-        dest: RegisterIndex,
-        source: UpValueIndex,
-    },
-    SetUpValue {
-        dest: UpValueIndex,
-        source: RegisterIndex,
-    },
-    Length {
-        dest: RegisterIndex,
-        source: RegisterIndex,
-    },
-    EqRR {
-        skip_if: bool,
-        left: RegisterIndex,
-        right: RegisterIndex,
-    },
-    EqRC {
-        skip_if: bool,
-        left: RegisterIndex,
-        right: ConstantIndex8,
-    },
-    EqCR {
-        skip_if: bool,
-        left: ConstantIndex8,
-        right: RegisterIndex,
-    },
-    EqCC {
-        skip_if: bool,
-        left: ConstantIndex8,
-        right: ConstantIndex8,
-    },
-    LessRR {
-        skip_if: bool,
-        left: RegisterIndex,
-        right: RegisterIndex,
-    },
-    LessRC {
-        skip_if: bool,
-        left: RegisterIndex,
-        right: ConstantIndex8,
-    },
-    LessCR {
-        skip_if: bool,
-        left: ConstantIndex8,
-        right: RegisterIndex,
-    },
-    LessCC {
-        skip_if: bool,
-        left: ConstantIndex8,
-        right: ConstantIndex8,
-    },
-    LessEqRR {
-        skip_if: bool,
-        left: RegisterIndex,
-        right: RegisterIndex,
-    },
-    LessEqRC {
-        skip_if: bool,
-        left: RegisterIndex,
-        right: ConstantIndex8,
-    },
-    LessEqCR {
-        skip_if: bool,
-        left: ConstantIndex8,
-        right: RegisterIndex,
-    },
-    LessEqCC {
-        skip_if: bool,
-        left: ConstantIndex8,
-        right: ConstantIndex8,
-    },
-    Not {
-        dest: RegisterIndex,
-        source: RegisterIndex,
-    },
-    Minus {
-        dest: RegisterIndex,
-        source: RegisterIndex,
-    },
-    AddRR {
-        dest: RegisterIndex,
-        left: RegisterIndex,
-        right: RegisterIndex,
-    },
-    AddRC {
-        dest: RegisterIndex,
-        left: RegisterIndex,
-        right: ConstantIndex8,
-    },
-    AddCR {
-        dest: RegisterIndex,
-        left: ConstantIndex8,
-        right: RegisterIndex,
-    },
-    AddCC {
-        dest: RegisterIndex,
-        left: ConstantIndex8,
-        right: ConstantIndex8,
-    },
-    SubRR {
-        dest: RegisterIndex,
-        left: RegisterIndex,
-        right: RegisterIndex,
-    },
-    SubRC {
-        dest: RegisterIndex,
-        left: RegisterIndex,
-        right: ConstantIndex8,
-    },
-    SubCR {
-        dest: RegisterIndex,
-        left: ConstantIndex8,
-        right: RegisterIndex,
-    },
-    SubCC {
-        dest: RegisterIndex,
-        left: ConstantIndex8,
-        right: ConstantIndex8,
-    },
-    MulRR {
-        dest: RegisterIndex,
-        left: RegisterIndex,
-        right: RegisterIndex,
-    },
-    MulRC {
-        dest: RegisterIndex,
-        left: RegisterIndex,
-        right: ConstantIndex8,
-    },
-    MulCR {
-        dest: RegisterIndex,
-        left: ConstantIndex8,
-        right: RegisterIndex,
-    },
-    MulCC {
-        dest: RegisterIndex,
-        left: ConstantIndex8,
-        right: ConstantIndex8,
-    },
-    DivRR {
-        dest: RegisterIndex,
-        left: RegisterIndex,
-        right: RegisterIndex,
-    },
-    DivRC {
-        dest: RegisterIndex,
-        left: RegisterIndex,
-        right: ConstantIndex8,
-    },
-    DivCR {
-        dest: RegisterIndex,
-        left: ConstantIndex8,
-        right: RegisterIndex,
-    },
-    DivCC {
-        dest: RegisterIndex,
-        left: ConstantIndex8,
-        right: ConstantIndex8,
-    },
-    IDivRR {
-        dest: RegisterIndex,
-        left: RegisterIndex,
-        right: RegisterIndex,
-    },
-    IDivRC {
-        dest: RegisterIndex,
-        left: RegisterIndex,
-        right: ConstantIndex8,
-    },
-    IDivCR {
-        dest: RegisterIndex,
-        left: ConstantIndex8,
-        right: RegisterIndex,
-    },
-    IDivCC {
-        dest: RegisterIndex,
-        left: ConstantIndex8,
-        right: ConstantIndex8,
-    },
-    ModRR {
-        dest: RegisterIndex,
-        left: RegisterIndex,
-        right: RegisterIndex,
-    },
-    ModRC {
-        dest: RegisterIndex,
-        left: RegisterIndex,
-        right: ConstantIndex8,
-    },
-    ModCR {
-        dest: RegisterIndex,
-        left: ConstantIndex8,
-        right: RegisterIndex,
-    },
-    ModCC {
-        dest: RegisterIndex,
-        left: ConstantIndex8,
-        right: ConstantIndex8,
-    },
-    PowRR {
-        dest: RegisterIndex,
-        left: RegisterIndex,
-        right: RegisterIndex,
-    },
-    PowRC {
-        dest: RegisterIndex,
-        left: RegisterIndex,
-        right: ConstantIndex8,
-    },
-    PowCR {
-        dest: RegisterIndex,
-        left: ConstantIndex8,
-        right: RegisterIndex,
-    },
-    PowCC {
-        dest: RegisterIndex,
-        left: ConstantIndex8,
-        right: ConstantIndex8,
-    },
-    BitAndRR {
-        dest: RegisterIndex,
-        left: RegisterIndex,
-        right: RegisterIndex,
-    },
-    BitAndRC {
-        dest: RegisterIndex,
-        left: RegisterIndex,
-        right: ConstantIndex8,
-    },
-    BitAndCR {
-        dest: RegisterIndex,
-        left: ConstantIndex8,
-        right: RegisterIndex,
-    },
-    BitAndCC {
-        dest: RegisterIndex,
-        left: ConstantIndex8,
-        right: ConstantIndex8,
-    },
-    BitOrRR {
-        dest: RegisterIndex,
-        left: RegisterIndex,
-        right: RegisterIndex,
-    },
-    BitOrRC {
-        dest: RegisterIndex,
-        left: RegisterIndex,
-        right: ConstantIndex8,
-    },
-    BitOrCR {
-        dest: RegisterIndex,
-        left: ConstantIndex8,
-        right: RegisterIndex,
-    },
-    BitOrCC {
-        dest: RegisterIndex,
-        left: ConstantIndex8,
-        right: ConstantIndex8,
-    },
-    BitXorRR {
-        dest: RegisterIndex,
-        left: RegisterIndex,
-        right: RegisterIndex,
-    },
-    BitXorRC {
-        dest: RegisterIndex,
-        left: RegisterIndex,
-        right: ConstantIndex8,
-    },
-    BitXorCR {
-        dest: RegisterIndex,
-        left: ConstantIndex8,
-        right: RegisterIndex,
-    },
-    BitXorCC {
-        dest: RegisterIndex,
-        left: ConstantIndex8,
-        right: ConstantIndex8,
-    },
-    ShiftLeftRR {
-        dest: RegisterIndex,
-        left: RegisterIndex,
-        right: RegisterIndex,
-    },
-    ShiftLeftRC {
-        dest: RegisterIndex,
-        left: RegisterIndex,
-        right: ConstantIndex8,
-    },
-    ShiftLeftCR {
-        dest: RegisterIndex,
-        left: ConstantIndex8,
-        right: RegisterIndex,
-    },
-    ShiftLeftCC {
-        dest: RegisterIndex,
-        left: ConstantIndex8,
-        right: ConstantIndex8,
-    },
-    ShiftRightRR {
-        dest: RegisterIndex,
-        left: RegisterIndex,
-        right: RegisterIndex,
-    },
-    ShiftRightRC {
-        dest: RegisterIndex,
-        left: RegisterIndex,
-        right: ConstantIndex8,
-    },
-    ShiftRightCR {
-        dest: RegisterIndex,
-        left: ConstantIndex8,
-        right: RegisterIndex,
-    },
-    ShiftRightCC {
-        dest: RegisterIndex,
-        left: ConstantIndex8,
-        right: ConstantIndex8,
-    },
-    BitNot {
-        dest: RegisterIndex,
-        source: RegisterIndex,
-    },
+impl OpCode {
+    /// This may not contain a valid operation, which must be checked with [`OpCode::try_decode`].
+    pub fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    pub fn into_raw(self) -> u32 {
+        self.0
+    }
+
+    pub fn encode(operation: Operation) -> Self {
+        fn pack(tag: u8, a: u8, b: u8, c: u8) -> u32 {
+            u32::from_le_bytes([tag, a, b, c])
+        }
+
+        fn wide(tag: u8, a: u8, bc: u16) -> u32 {
+            (bc as u32) << 16 | pack(tag, a, 0, 0)
+        }
+
+        fn rc_flag(operand: u8, index: RCIndex) -> u8 {
+            (matches!(index, RCIndex::Constant(_)) as u8) << (operand - 1)
+        }
+
+        fn rc_index(index: RCIndex) -> u8 {
+            match index {
+                RCIndex::Register(i) => i.0,
+                RCIndex::Constant(i) => i.0,
+            }
+        }
+
+        Self(match operation {
+            Operation::Move { dest, source } => pack(0x00, dest.0, source.0, 0),
+            Operation::LoadConstant { dest, constant } => wide(0x01, dest.0, constant.0),
+            Operation::LoadBool {
+                dest,
+                value,
+                skip_next,
+            } => pack(0x02, dest.0, value as u8, skip_next as u8),
+            Operation::LoadNil { dest, count } => pack(0x03, dest.0, count, 0),
+            Operation::NewTable {
+                dest,
+                array_size,
+                map_size,
+            } => pack(0x04, dest.0, array_size, map_size),
+            Operation::SetList { base, count } => pack(0x05, base.0, count.into_u8(), 0),
+            Operation::Call {
+                func,
+                args,
+                returns,
+            } => pack(0x06, func.0, args.into_u8(), returns.into_u8()),
+            Operation::TailCall { func, args } => pack(0x07, func.0, args.into_u8(), 0),
+            Operation::Return { start, count } => pack(0x08, start.0, count.into_u8(), 0),
+            Operation::VarArgs { dest, count } => pack(0x09, dest.0, count.into_u8(), 0),
+            Operation::Jump {
+                close_upvalues,
+                offset,
+            } => wide(0x0a, close_upvalues.into_raw(), offset as u16),
+            Operation::Test { value, is_true } => pack(0x0b, value.0, is_true as u8, 0),
+            Operation::TestSet {
+                dest,
+                value,
+                is_true,
+            } => pack(0x0c, dest.0, value.0, is_true as u8),
+            Operation::Closure { dest, proto } => pack(0x0d, dest.0, proto.0, 0),
+            Operation::NumericForPrep { base, jump } => wide(0x0e, base.0, jump as u16),
+            Operation::NumericForLoop { base, jump } => wide(0x0f, base.0, jump as u16),
+            Operation::GenericForCall { base, var_count } => pack(0x10, base.0, var_count, 0),
+            Operation::GenericForLoop { base, jump } => wide(0x11, base.0, jump as u16),
+            Operation::Concat {
+                dest,
+                source,
+                count,
+            } => pack(0x12, dest.0, source.0, count),
+            Operation::GetUpValue { dest, source } => pack(0x13, dest.0, source.0, 0),
+            Operation::SetUpValue { dest, source } => pack(0x14, dest.0, source.0, 0),
+            Operation::Length { dest, source } => pack(0x15, dest.0, source.0, 0),
+            Operation::Not { dest, source } => pack(0x16, dest.0, source.0, 0),
+            Operation::Minus { dest, source } => pack(0x17, dest.0, source.0, 0),
+            Operation::BitNot { dest, source } => pack(0x18, dest.0, source.0, 0),
+            Operation::GetTable { dest, table, key } => {
+                pack(0x20 | rc_flag(2, key), dest.0, table.0, rc_index(key))
+            }
+            Operation::GetUpTable { dest, table, key } => {
+                pack(0x24 | rc_flag(2, key), dest.0, table.0, rc_index(key))
+            }
+            Operation::Method { base, table, key } => {
+                pack(0x28 | rc_flag(2, key), base.0, table.0, rc_index(key))
+            }
+            Operation::SetTable { table, key, value } => pack(
+                0x2c | rc_flag(1, key) | rc_flag(2, value),
+                table.0,
+                rc_index(key),
+                rc_index(value),
+            ),
+            Operation::SetUpTable { table, key, value } => pack(
+                0x30 | rc_flag(1, key) | rc_flag(2, value),
+                table.0,
+                rc_index(key),
+                rc_index(value),
+            ),
+            Operation::Eq {
+                skip_if,
+                left,
+                right,
+            } => pack(
+                0x34 | rc_flag(1, left) | rc_flag(2, right),
+                skip_if as u8,
+                rc_index(left),
+                rc_index(right),
+            ),
+            Operation::Less {
+                skip_if,
+                left,
+                right,
+            } => pack(
+                0x38 | rc_flag(1, left) | rc_flag(2, right),
+                skip_if as u8,
+                rc_index(left),
+                rc_index(right),
+            ),
+            Operation::LessEq {
+                skip_if,
+                left,
+                right,
+            } => pack(
+                0x3c | rc_flag(1, left) | rc_flag(2, right),
+                skip_if as u8,
+                rc_index(left),
+                rc_index(right),
+            ),
+            Operation::Add { dest, left, right } => pack(
+                0x40 | rc_flag(1, left) | rc_flag(2, right),
+                dest.0,
+                rc_index(left),
+                rc_index(right),
+            ),
+            Operation::Sub { dest, left, right } => pack(
+                0x44 | rc_flag(1, left) | rc_flag(2, right),
+                dest.0,
+                rc_index(left),
+                rc_index(right),
+            ),
+            Operation::Mul { dest, left, right } => pack(
+                0x48 | rc_flag(1, left) | rc_flag(2, right),
+                dest.0,
+                rc_index(left),
+                rc_index(right),
+            ),
+            Operation::Div { dest, left, right } => pack(
+                0x4c | rc_flag(1, left) | rc_flag(2, right),
+                dest.0,
+                rc_index(left),
+                rc_index(right),
+            ),
+            Operation::IDiv { dest, left, right } => pack(
+                0x50 | rc_flag(1, left) | rc_flag(2, right),
+                dest.0,
+                rc_index(left),
+                rc_index(right),
+            ),
+            Operation::Mod { dest, left, right } => pack(
+                0x54 | rc_flag(1, left) | rc_flag(2, right),
+                dest.0,
+                rc_index(left),
+                rc_index(right),
+            ),
+            Operation::Pow { dest, left, right } => pack(
+                0x58 | rc_flag(1, left) | rc_flag(2, right),
+                dest.0,
+                rc_index(left),
+                rc_index(right),
+            ),
+            Operation::BitAnd { dest, left, right } => pack(
+                0x5c | rc_flag(1, left) | rc_flag(2, right),
+                dest.0,
+                rc_index(left),
+                rc_index(right),
+            ),
+            Operation::BitOr { dest, left, right } => pack(
+                0x60 | rc_flag(1, left) | rc_flag(2, right),
+                dest.0,
+                rc_index(left),
+                rc_index(right),
+            ),
+            Operation::BitXor { dest, left, right } => pack(
+                0x64 | rc_flag(1, left) | rc_flag(2, right),
+                dest.0,
+                rc_index(left),
+                rc_index(right),
+            ),
+            Operation::ShiftLeft { dest, left, right } => pack(
+                0x68 | rc_flag(1, left) | rc_flag(2, right),
+                dest.0,
+                rc_index(left),
+                rc_index(right),
+            ),
+            Operation::ShiftRight { dest, left, right } => pack(
+                0x6c | rc_flag(1, left) | rc_flag(2, right),
+                dest.0,
+                rc_index(left),
+                rc_index(right),
+            ),
+        })
+    }
+
+    /// # Panics
+    ///
+    /// Panics if this is not a valid operation.
+    #[inline]
+    pub fn decode(self) -> Operation {
+        match self.try_decode() {
+            Some(operation) => operation,
+            None => panic!("invalid opcode"),
+        }
+    }
+
+    #[inline]
+    pub fn try_decode(self) -> Option<Operation> {
+        let [tag, a, b, c] = self.0.to_le_bytes();
+        let bc = (self.0 >> 16) as u16;
+        let rc = |operand: u8, index: u8| {
+            if tag & (1 << (operand - 1)) != 0 {
+                RCIndex::Constant(ConstantIndex8(index))
+            } else {
+                RCIndex::Register(RegisterIndex(index))
+            }
+        };
+
+        Some(match tag {
+            0x00 => Operation::Move {
+                dest: RegisterIndex(a),
+                source: RegisterIndex(b),
+            },
+            0x01 => Operation::LoadConstant {
+                dest: RegisterIndex(a),
+                constant: ConstantIndex16(bc),
+            },
+            0x02 => Operation::LoadBool {
+                dest: RegisterIndex(a),
+                value: b != 0,
+                skip_next: c != 0,
+            },
+            0x03 => Operation::LoadNil {
+                dest: RegisterIndex(a),
+                count: b,
+            },
+            0x04 => Operation::NewTable {
+                dest: RegisterIndex(a),
+                array_size: b,
+                map_size: c,
+            },
+            0x05 => Operation::SetList {
+                base: RegisterIndex(a),
+                count: VarCount::from_u8(b),
+            },
+            0x06 => Operation::Call {
+                func: RegisterIndex(a),
+                args: VarCount::from_u8(b),
+                returns: VarCount::from_u8(c),
+            },
+            0x07 => Operation::TailCall {
+                func: RegisterIndex(a),
+                args: VarCount::from_u8(b),
+            },
+            0x08 => Operation::Return {
+                start: RegisterIndex(a),
+                count: VarCount::from_u8(b),
+            },
+            0x09 => Operation::VarArgs {
+                dest: RegisterIndex(a),
+                count: VarCount::from_u8(b),
+            },
+            0x0a => Operation::Jump {
+                close_upvalues: Opt254::from_raw(a),
+                offset: bc as i16,
+            },
+            0x0b => Operation::Test {
+                value: RegisterIndex(a),
+                is_true: b != 0,
+            },
+            0x0c => Operation::TestSet {
+                dest: RegisterIndex(a),
+                value: RegisterIndex(b),
+                is_true: c != 0,
+            },
+            0x0d => Operation::Closure {
+                dest: RegisterIndex(a),
+                proto: PrototypeIndex(b),
+            },
+            0x0e => Operation::NumericForPrep {
+                base: RegisterIndex(a),
+                jump: bc as i16,
+            },
+            0x0f => Operation::NumericForLoop {
+                base: RegisterIndex(a),
+                jump: bc as i16,
+            },
+            0x10 => Operation::GenericForCall {
+                base: RegisterIndex(a),
+                var_count: b,
+            },
+            0x11 => Operation::GenericForLoop {
+                base: RegisterIndex(a),
+                jump: bc as i16,
+            },
+            0x12 => Operation::Concat {
+                dest: RegisterIndex(a),
+                source: RegisterIndex(b),
+                count: c,
+            },
+            0x13 => Operation::GetUpValue {
+                dest: RegisterIndex(a),
+                source: UpValueIndex(b),
+            },
+            0x14 => Operation::SetUpValue {
+                dest: UpValueIndex(a),
+                source: RegisterIndex(b),
+            },
+            0x15 => Operation::Length {
+                dest: RegisterIndex(a),
+                source: RegisterIndex(b),
+            },
+            0x16 => Operation::Not {
+                dest: RegisterIndex(a),
+                source: RegisterIndex(b),
+            },
+            0x17 => Operation::Minus {
+                dest: RegisterIndex(a),
+                source: RegisterIndex(b),
+            },
+            0x18 => Operation::BitNot {
+                dest: RegisterIndex(a),
+                source: RegisterIndex(b),
+            },
+            0x20 | 0x22 => Operation::GetTable {
+                dest: RegisterIndex(a),
+                table: RegisterIndex(b),
+                key: rc(2, c),
+            },
+            0x24 | 0x26 => Operation::GetUpTable {
+                dest: RegisterIndex(a),
+                table: UpValueIndex(b),
+                key: rc(2, c),
+            },
+            0x28 | 0x2a => Operation::Method {
+                base: RegisterIndex(a),
+                table: RegisterIndex(b),
+                key: rc(2, c),
+            },
+            0x2c..=0x2f => Operation::SetTable {
+                table: RegisterIndex(a),
+                key: rc(1, b),
+                value: rc(2, c),
+            },
+            0x30..=0x33 => Operation::SetUpTable {
+                table: UpValueIndex(a),
+                key: rc(1, b),
+                value: rc(2, c),
+            },
+            0x34..=0x37 => Operation::Eq {
+                skip_if: a != 0,
+                left: rc(1, b),
+                right: rc(2, c),
+            },
+            0x38..=0x3b => Operation::Less {
+                skip_if: a != 0,
+                left: rc(1, b),
+                right: rc(2, c),
+            },
+            0x3c..=0x3f => Operation::LessEq {
+                skip_if: a != 0,
+                left: rc(1, b),
+                right: rc(2, c),
+            },
+            0x40..=0x43 => Operation::Add {
+                dest: RegisterIndex(a),
+                left: rc(1, b),
+                right: rc(2, c),
+            },
+            0x44..=0x47 => Operation::Sub {
+                dest: RegisterIndex(a),
+                left: rc(1, b),
+                right: rc(2, c),
+            },
+            0x48..=0x4b => Operation::Mul {
+                dest: RegisterIndex(a),
+                left: rc(1, b),
+                right: rc(2, c),
+            },
+            0x4c..=0x4f => Operation::Div {
+                dest: RegisterIndex(a),
+                left: rc(1, b),
+                right: rc(2, c),
+            },
+            0x50..=0x53 => Operation::IDiv {
+                dest: RegisterIndex(a),
+                left: rc(1, b),
+                right: rc(2, c),
+            },
+            0x54..=0x57 => Operation::Mod {
+                dest: RegisterIndex(a),
+                left: rc(1, b),
+                right: rc(2, c),
+            },
+            0x58..=0x5b => Operation::Pow {
+                dest: RegisterIndex(a),
+                left: rc(1, b),
+                right: rc(2, c),
+            },
+            0x5c..=0x5f => Operation::BitAnd {
+                dest: RegisterIndex(a),
+                left: rc(1, b),
+                right: rc(2, c),
+            },
+            0x60..=0x63 => Operation::BitOr {
+                dest: RegisterIndex(a),
+                left: rc(1, b),
+                right: rc(2, c),
+            },
+            0x64..=0x67 => Operation::BitXor {
+                dest: RegisterIndex(a),
+                left: rc(1, b),
+                right: rc(2, c),
+            },
+            0x68..=0x6b => Operation::ShiftLeft {
+                dest: RegisterIndex(a),
+                left: rc(1, b),
+                right: rc(2, c),
+            },
+            0x6c..=0x6f => Operation::ShiftRight {
+                dest: RegisterIndex(a),
+                left: rc(1, b),
+                right: rc(2, c),
+            },
+            _ => return None,
+        })
+    }
 }

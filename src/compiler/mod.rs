@@ -4,7 +4,6 @@ pub mod lexer;
 mod operators;
 pub mod parser;
 mod register_allocator;
-pub mod string_utils;
 
 /// A simple and small hasher, only used for data structures internal to the compiler.
 #[derive(Default)]
@@ -35,12 +34,16 @@ impl core::hash::Hasher for Hasher {
 }
 
 type BuildHasher = core::hash::BuildHasherDefault<Hasher>;
-type HashMap<K, V> = hashbrown::HashMap<K, V, BuildHasher>;
+pub(crate) type HashMap<K, V> = hashbrown::HashMap<K, V, BuildHasher>;
 type HashSet<K> = hashbrown::HashSet<K, BuildHasher>;
 
+pub use crate::{
+    string_utils,
+    types::{FunctionRef, LineNumber},
+};
+
 pub use self::{
-    compiler::{compile_chunk, CompileError, CompileErrorKind, CompiledPrototype, FunctionRef},
+    compiler::{compile_chunk, CompileError, CompileErrorKind, CompiledPrototype},
     interning::StringInterner,
-    lexer::LineNumber,
     parser::{parse_chunk, ParseError, ParseErrorKind},
 };

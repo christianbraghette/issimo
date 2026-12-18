@@ -6,8 +6,10 @@ extern crate std;
 
 pub mod any;
 pub mod async_callback;
+pub mod bytecode;
 pub mod callback;
 pub mod closure;
+#[cfg(feature = "compiler")]
 pub mod compiler;
 pub mod constant;
 pub mod conversion;
@@ -25,6 +27,7 @@ pub mod stack;
 pub mod stash;
 pub mod stdlib;
 pub mod string;
+pub mod string_utils;
 pub mod table;
 pub mod thread;
 pub mod types;
@@ -35,8 +38,9 @@ pub use gc_arena::metrics::MemoryError;
 
 pub use self::{
     async_callback::{async_sequence, SequenceReturn},
+    bytecode::BytecodeError,
     callback::{BoxSequence, Callback, CallbackFn, CallbackReturn, Sequence, SequencePoll},
-    closure::{Closure, CompilerError, FunctionPrototype},
+    closure::{Closure, FunctionPrototype},
     constant::Constant,
     conversion::{FromMultiValue, FromValue, IntoMultiValue, IntoValue, Variadic},
     error::{Error, ExternError, RuntimeError, TypeError},
@@ -58,3 +62,6 @@ pub use self::{
     userdata::UserData,
     value::Value,
 };
+
+#[cfg(feature = "compiler")]
+pub use self::closure::CompilerError;

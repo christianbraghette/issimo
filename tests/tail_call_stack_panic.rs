@@ -1,3 +1,5 @@
+#![cfg(feature = "compiler")]
+
 use std::string::String as StdString;
 
 use piccolo::{meta_ops::MetaCallError, Closure, Executor, Lua};

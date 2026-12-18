@@ -1,3 +1,5 @@
+#![cfg(feature = "compiler")]
+
 use std::{
     future::Future,
     pin::pin,

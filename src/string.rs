@@ -11,7 +11,7 @@ use gc_arena::{
 };
 
 use crate::{
-    compiler::string_utils::{debug_utf8_lossy, display_utf8_lossy},
+    string_utils::{debug_utf8_lossy, display_utf8_lossy},
     Integer,
 };
 
@@ -491,6 +491,11 @@ impl<'gc> InternedStringSet<'gc> {
             );
             string
         })
+    }
+
+    /// Like [`InternedStringSet::intern_static`], but the result can be garbage collected.
+    pub(crate) fn intern_flash(self, mc: &Mutation<'gc>, s: &'static [u8]) -> String<'gc> {
+        self.intern_with(mc, s, || String::from_static(mc, s))
     }
 
     /// Create a string with the given length by writing its contents, which are initially zero.

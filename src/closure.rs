@@ -1,23 +1,29 @@
 use core::{
     fmt,
     hash::{Hash, Hasher},
+    ops::Deref,
 };
 
 use gc_arena::{lock::Lock, metrics::MemoryError, Collect, Gc, GcVec, Mutation, Tail};
 use thiserror::Error;
 
 use crate::{
-    compiler::string_utils::estimate_tokens,
-    compiler::{self, CompiledPrototype, FunctionRef, LineNumber},
+    bytecode::{Bytecode, BytecodeError},
     opcode::OpCode,
     thread::OpenUpValue,
-    types::UpValueDescriptor,
+    types::{FunctionRef, OpCodeLine, UpValueDescriptor},
     Constant, Context, String, Table, Value,
+};
+#[cfg(feature = "compiler")]
+use crate::{
+    compiler::{self, CompiledPrototype},
+    string_utils::estimate_tokens,
 };
 
 // Note: These errors must not have #[error(transparent)] so that
 // anyhow::Error::root_cause and downcasting work as expected by the
 // interpreter. (Even though that gives slightly cleaner error messages).
+#[cfg(feature = "compiler")]
 #[derive(Debug, Error)]
 pub enum CompilerError {
     #[error("parse error")]
@@ -30,8 +36,31 @@ pub enum CompilerError {
 
 /// The maximum memory required to compile a chunk, for every token of source code. The measured values
 /// are between 18 and 40 words, depending on the code.
+#[cfg(feature = "compiler")]
 const COMPILER_MEMORY_PER_TOKEN: usize = 42 * core::mem::size_of::<usize>();
+#[cfg(feature = "compiler")]
 const COMPILER_MEMORY_BASE: usize = 1024;
+
+/// A part of a function which never changes. It is either stored in the garbage collected heap, or used
+/// directly from flash memory.
+#[derive(Debug, Collect)]
+#[collect(no_drop)]
+pub enum ProtoSlice<'gc, T: Copy + 'static> {
+    Heap(GcVec<'gc, T>),
+    Static(&'static [T]),
+}
+
+impl<'gc, T: Copy> Deref for ProtoSlice<'gc, T> {
+    type Target = [T];
+
+    #[inline]
+    fn deref(&self) -> &[T] {
+        match self {
+            Self::Heap(vec) => vec,
+            Self::Static(slice) => slice,
+        }
+    }
+}
 
 /// A compiled Lua function.
 ///
@@ -49,12 +78,23 @@ pub struct FunctionPrototype<'gc> {
     pub has_varargs: bool,
     pub stack_size: u16,
     pub constants: GcVec<'gc, Constant<String<'gc>>>,
-    pub opcodes: GcVec<'gc, OpCode>,
-    pub opcode_line_numbers: GcVec<'gc, (usize, LineNumber)>,
+    pub opcodes: ProtoSlice<'gc, OpCode>,
+    pub opcode_line_numbers: ProtoSlice<'gc, OpCodeLine>,
     pub upvalues: GcVec<'gc, UpValueDescriptor>,
     pub prototypes: GcVec<'gc, Gc<'gc, FunctionPrototype<'gc>>>,
 }
 
+impl<'gc> FunctionPrototype<'gc> {
+    /// Returns the main function, only allocating memory for the parts that can't be used in place.
+    pub fn from_bytecode(
+        ctx: Context<'gc>,
+        bytecode: &Bytecode<'static>,
+    ) -> Result<Self, MemoryError> {
+        bytecode.load(ctx)
+    }
+}
+
+#[cfg(feature = "compiler")]
 impl<'gc> FunctionPrototype<'gc> {
     pub fn from_compiled(
         mc: &Mutation<'gc>,
@@ -100,8 +140,11 @@ impl<'gc> FunctionPrototype<'gc> {
                 has_varargs: compiled_function.has_varargs,
                 stack_size: compiled_function.stack_size,
                 constants,
-                opcodes: GcVec::from_slice(mc, &cf.opcodes),
-                opcode_line_numbers: GcVec::from_slice(mc, &cf.opcode_line_numbers),
+                opcodes: ProtoSlice::Heap(GcVec::from_slice(mc, &cf.opcodes)),
+                opcode_line_numbers: ProtoSlice::Heap(GcVec::from_slice(
+                    mc,
+                    &cf.opcode_line_numbers,
+                )),
                 upvalues: GcVec::from_slice(mc, &cf.upvalues),
                 prototypes,
             }
@@ -270,6 +313,56 @@ impl<'gc> Closure<'gc> {
         self.0
     }
 
+    /// Create the main function of precompiled code, using the globals table as the `_ENV` table.
+    ///
+    /// See [`Lua::load_bytecode`](crate::Lua::load_bytecode).
+    pub fn load_bytecode(
+        ctx: Context<'gc>,
+        bytecode: &'static [u8],
+    ) -> Result<Closure<'gc>, BytecodeError> {
+        Self::from_bytecode(ctx, || Bytecode::verify(bytecode), ctx.globals())
+    }
+
+    /// Like [`Closure::load_bytecode`], but for bytecode that has already been verified.
+    ///
+    /// See [`Bytecode::assume_verified`].
+    pub fn load_verified_bytecode(
+        ctx: Context<'gc>,
+        bytecode: &'static [u8],
+    ) -> Result<Closure<'gc>, BytecodeError> {
+        Self::from_bytecode(ctx, || Bytecode::assume_verified(bytecode), ctx.globals())
+    }
+
+    /// Create the main function of precompiled code, using the given table as the `_ENV` table.
+    pub fn from_bytecode(
+        ctx: Context<'gc>,
+        get_bytecode: impl FnOnce() -> Result<Bytecode<'static>, BytecodeError>,
+        env: Table<'gc>,
+    ) -> Result<Closure<'gc>, BytecodeError> {
+        let load = || {
+            let proto = FunctionPrototype::from_bytecode(ctx, &get_bytecode()?)?;
+            ctx.ensure_headroom()?;
+            Ok(Closure::new(&ctx, proto, Some(env)).expect("invalid bytecode"))
+        };
+        load().inspect_err(|err| {
+            if let BytecodeError::OutOfMemory(_) = err {
+                // Not all allocations are part of the heap, so it may not know about this.
+                ctx.metrics().out_of_memory();
+            }
+        })
+    }
+
+    pub fn prototype(self) -> Gc<'gc, FunctionPrototype<'gc>> {
+        *self.0.head()
+    }
+
+    pub fn upvalues(self) -> &'gc [UpValue<'gc>] {
+        self.0.tail()
+    }
+}
+
+#[cfg(feature = "compiler")]
+impl<'gc> Closure<'gc> {
     /// Compile a top-level closure from source, using the globals table as the `_ENV` table.
     pub fn load(
         ctx: Context<'gc>,
@@ -288,13 +381,5 @@ impl<'gc> Closure<'gc> {
     ) -> Result<Closure<'gc>, CompilerError> {
         let proto = FunctionPrototype::compile(ctx, name.unwrap_or("<anonymous>"), source)?;
         Ok(Closure::new(&ctx, proto, Some(env)).unwrap())
-    }
-
-    pub fn prototype(self) -> Gc<'gc, FunctionPrototype<'gc>> {
-        *self.0.head()
-    }
-
-    pub fn upvalues(self) -> &'gc [UpValue<'gc>] {
-        self.0.tail()
     }
 }

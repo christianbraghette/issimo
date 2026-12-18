@@ -1,4 +1,5 @@
 //! Compiling a deeply nested script must fail with an error, and never overflow the native stack.
+#![cfg(feature = "compiler")]
 
 use std::thread;
 

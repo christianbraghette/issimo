@@ -1,3 +1,5 @@
+#![cfg(feature = "compiler")]
+
 use piccolo::{Closure, Executor, ExternError, Lua};
 
 #[test]

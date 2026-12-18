@@ -2,6 +2,7 @@
 //! limit has been set. Any allocation which isn't checked will abort this test.
 //!
 //! This has to be the only test in this file, as the allocator is shared by all of them.
+#![cfg(feature = "compiler")]
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -9,7 +10,10 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
 
-use piccolo::{Executor, ExternError, Lua};
+use piccolo::{
+    bytecode::{self, CompileOptions},
+    Executor, ExternError, Lua,
+};
 
 struct Limited;
 
@@ -90,10 +94,35 @@ fn run_endless(lua: &mut Lua) {
 #[test]
 fn global_allocator_failure() {
     // The exact point of failure depends on the size
-    for kb in (100..200).step_by(7).chain([500, 1000]) {
+    for kb in (100..200).step_by(3).chain([500, 1000]) {
         let mut lua = Lua::core();
         LIMIT.store(USED.load(Relaxed) + kb * 1024, Relaxed);
         run_endless(&mut lua);
         LIMIT.store(usize::MAX, Relaxed);
     }
+
+    let mut source = String::from("local t = {}\n");
+    for i in 0..200 {
+        source += &format!("t.field{i} = function(a) return a .. 'constant number {i}' end\n");
+    }
+    let options = CompileOptions::default();
+    let data = bytecode::compile(source.as_bytes(), options).unwrap();
+    let mut words = vec![0u32; data.len() / 4];
+    for (word, bytes) in words.iter_mut().zip(data.chunks(4)) {
+        *word = u32::from_le_bytes(bytes.try_into().unwrap());
+    }
+    let words: &'static [u32] = words.leak();
+    let data = unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), data.len()) };
+    let mut loaded = 0;
+    for kb in 8..300 {
+        let mut lua = Lua::core();
+        LIMIT.store(USED.load(Relaxed) + kb * 1024, Relaxed);
+        let result = lua.load_bytecode(data);
+        LIMIT.store(usize::MAX, Relaxed);
+        match result {
+            Ok(_) => loaded += 1,
+            Err(err) => assert_eq!(err.to_string(), "runtime error: not enough memory"),
+        }
+    }
+    assert!(loaded > 0 && loaded < 292, "{loaded}");
 }

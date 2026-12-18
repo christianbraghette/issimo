@@ -1,4 +1,5 @@
 //! Run all of the test scripts while collecting garbage (and moving objects) as often as possible.
+#![cfg(feature = "compiler")]
 
 use std::fs::{read, read_dir};
 

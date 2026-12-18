@@ -16,6 +16,16 @@
 - **Breaking** - Add a `max_nesting` parameter to `compiler::parse_chunk`, rename
   `ParseErrorKind::RecursionLimit` to `NestingLimit`
 - Fix panics and an endless loop in the compiler when a function uses all 256 registers
+- Add precompiled bytecode that is verified and then executed directly from flash memory, with
+  `Lua::load_bytecode`, `include_bytecode!`, and the `piccolo-luac` crate
+- Add the `compiler` feature, enabled by default. Firmware that only runs bytecode does not need it
+- **Breaking** - `OpCode` is a 32-bit integer with a documented format, and
+  `FunctionPrototype::opcodes` and `opcode_line_numbers` are a `ProtoSlice`
+- Fix objects being freed while they are still in use, if the heap grows while the garbage collector looks
+  for objects that did not fit in its queue
+- Fix `table.insert` and `table.remove` never giving back control if `__len` returns a huge length
+- Fix running out of memory with many nested coroutines, and locals not being set to nil when a function
+  uses all 256 registers
 - Add `Interrupt`, to pause and resume Lua code from interrupt handlers or other tasks, and
   `Lua::execute_async` to run it as part of any async executor
 - Add `Lua::load_print`, `Lua::set_gc_pacing` and `Lua::reserved_memory`

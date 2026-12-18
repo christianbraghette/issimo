@@ -10,6 +10,7 @@
 //! ```
 //! where `mode` dictates how to handle errors
 //! and `script` is a valid Lua script.
+#![cfg(feature = "compiler")]
 
 use piccolo::{Closure, Executor, Lua};
 use std::{fs::read_dir, io::BufRead, path::PathBuf, sync::mpsc::channel};

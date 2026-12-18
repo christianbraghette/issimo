@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "gc-arena",
     "gc-arena/derive",
+    "luac",
 ]
 
 [workspace.package]
@@ -32,12 +33,17 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["compiler"]
+# Everything that is required to load source code. This is not used by firmware that only runs bytecode.
+compiler = ["dep:hashbrown"]
+
 [dependencies]
 allocator-api2.workspace = true
 anyhow.workspace = true
 critical-section.workspace = true
 gc-arena.workspace = true
-hashbrown.workspace = true
+hashbrown = { workspace = true, optional = true }
 libm.workspace = true
 thiserror.workspace = true
 

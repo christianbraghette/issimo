@@ -96,6 +96,12 @@ impl Pacing {
 #[non_exhaustive]
 pub struct MemoryError {}
 
+impl From<alloc::collections::TryReserveError> for MemoryError {
+    fn from(_: alloc::collections::TryReserveError) -> Self {
+        MemoryError {}
+    }
+}
+
 impl fmt::Display for MemoryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("not enough memory")

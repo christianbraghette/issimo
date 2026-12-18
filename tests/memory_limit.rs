@@ -1,4 +1,5 @@
 //! Scripts that use too much memory must fail with a normal Lua error.
+#![cfg(feature = "compiler")]
 
 use piccolo::{Closure, CompilerError, Executor, ExternError, Lua};
 

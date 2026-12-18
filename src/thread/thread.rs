@@ -269,20 +269,26 @@ pub struct OpenUpValue<'gc> {
 impl<'gc> OpenUpValue<'gc> {
     const UPGRADE_ERR: &'static str = "thread not finalized: upvalues not closed";
 
+    // The captured register always exists in code created by the compiler. The bytecode verifier doesn't
+    // check this, other bytecode may remove it from the stack. It is then always nil, here and everywhere
+    // else in this file.
+
     pub fn get(self, mc: &Mutation<'gc>) -> Value<'gc> {
         self.thread
             .upgrade(mc)
             .expect(Self::UPGRADE_ERR)
             .borrow()
-            .stack[self.stack_index]
+            .stack
+            .get(self.stack_index)
+            .copied()
+            .unwrap_or_default()
     }
 
     pub fn set(self, mc: &Mutation<'gc>, v: Value<'gc>) {
-        self.thread
-            .upgrade(mc)
-            .expect(Self::UPGRADE_ERR)
-            .borrow_mut(mc)
-            .stack[self.stack_index] = v;
+        let thread = self.thread.upgrade(mc).expect(Self::UPGRADE_ERR);
+        if let Some(register) = thread.borrow_mut(mc).stack.get_mut(self.stack_index) {
+            *register = v;
+        }
     }
 }
 
@@ -579,7 +585,12 @@ impl<'gc> ThreadState<'gc> {
                     debug_assert!(open_upvalue.thread.upgrade(mc).unwrap().as_ptr() == this_ptr);
                     upval.set(
                         mc,
-                        UpValueState::Closed(self.stack[open_upvalue.stack_index]),
+                        UpValueState::Closed(
+                            self.stack
+                                .get(open_upvalue.stack_index)
+                                .copied()
+                                .unwrap_or_default(),
+                        ),
                     );
                 }
                 UpValueState::Closed(_) => panic!("upvalue is not open"),
@@ -601,7 +612,12 @@ impl<'gc> ThreadState<'gc> {
             if !Gc::is_dead(fc, UpValue::into_inner(upval)) {
                 match upval.get() {
                     UpValueState::Open(open_upvalue) => {
-                        match self.stack[open_upvalue.stack_index] {
+                        match self
+                            .stack
+                            .get(open_upvalue.stack_index)
+                            .copied()
+                            .unwrap_or_default()
+                        {
                             Value::String(s) => Gc::resurrect(fc, String::into_inner(s)),
                             Value::Table(t) => Gc::resurrect(fc, Table::into_inner(t)),
                             Value::Function(Function::Closure(c)) => {
@@ -643,15 +659,12 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
     /// returns a view of the Lua frame's registers
     pub(super) fn registers<'b>(&'b mut self) -> LuaRegisters<'gc, 'b> {
         match self.state.frames.last_mut() {
-            Some(Frame::Lua {
-                bottom, base, pc, ..
-            }) => {
+            Some(Frame::Lua { base, pc, .. }) => {
                 let (upper_stack, stack_frame) = self.state.stack[..].split_at_mut(*base);
                 LuaRegisters {
                     pc,
                     stack_frame,
                     upper_stack,
-                    bottom: *bottom,
                     base: *base,
                     open_upvalues: &mut self.state.open_upvalues,
                     thread: self.thread,
@@ -1017,7 +1030,6 @@ pub(super) struct LuaRegisters<'gc, 'a> {
     pub pc: &'a mut usize,
     pub stack_frame: &'a mut [Value<'gc>],
     upper_stack: &'a mut [Value<'gc>],
-    bottom: usize,
     base: usize,
     open_upvalues: &'a mut vec::Vec<UpValue<'gc>, MetricsAlloc<'gc>>,
     thread: Thread<'gc>,
@@ -1049,11 +1061,10 @@ impl<'gc, 'a> LuaRegisters<'gc, 'a> {
         match upvalue.get() {
             UpValueState::Open(open_upvalue) => {
                 if GcWeak::id(open_upvalue.thread) == Gc::id(self.thread.0) {
-                    assert!(
-                        open_upvalue.stack_index < self.bottom,
-                        "upvalues must be above the current Lua frame"
-                    );
-                    self.upper_stack[open_upvalue.stack_index]
+                    self.upper_stack
+                        .get(open_upvalue.stack_index)
+                        .copied()
+                        .unwrap_or_default()
                 } else {
                     open_upvalue.get(mc)
                 }
@@ -1071,11 +1082,9 @@ impl<'gc, 'a> LuaRegisters<'gc, 'a> {
         match upvalue.get() {
             UpValueState::Open(open_upvalue) => {
                 if GcWeak::id(open_upvalue.thread) == Gc::id(self.thread.0) {
-                    assert!(
-                        open_upvalue.stack_index < self.bottom,
-                        "upvalues must be above the current Lua frame"
-                    );
-                    self.upper_stack[open_upvalue.stack_index] = value;
+                    if let Some(register) = self.upper_stack.get_mut(open_upvalue.stack_index) {
+                        *register = value;
+                    }
                 } else {
                     open_upvalue.set(mc, value);
                 }
@@ -1105,7 +1114,10 @@ impl<'gc, 'a> LuaRegisters<'gc, 'a> {
                         UpValueState::Closed(if open_upvalue.stack_index < self.base {
                             self.upper_stack[open_upvalue.stack_index]
                         } else {
-                            self.stack_frame[open_upvalue.stack_index - self.base]
+                            self.stack_frame
+                                .get(open_upvalue.stack_index - self.base)
+                                .copied()
+                                .unwrap_or_default()
                         }),
                     );
                 }
