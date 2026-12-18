@@ -536,3 +536,54 @@ fn memory_limit() {
     drop(arena);
     assert_eq!(metrics.memory_usage(), 0, "all memory must be released");
 }
+
+/// The gray queue is bounded, beyond that all handles are searched for gray objects. More handles may be
+/// added while this is being done.
+#[test]
+fn gray_queue_overflow_while_allocating() {
+    // Large, so that only a few of them are traced at a time
+    type Slot<'gc> = Gc<'gc, RefLock<(Gc<'gc, Static<usize>>, [usize; 60])>>;
+    type Slots<'gc> = Gc<'gc, RefLock<Vec<Slot<'gc>>>>;
+    const COUNT: usize = 1000;
+
+    for seed in 1..=4 {
+        let mut rng = Rng(seed);
+        let mut arena = Arena::<Rootable![Slots<'_>]>::new(|mc| {
+            let slot = |_| Gc::new(mc, RefLock::new((Gc::new(mc, Static(0)), [0; 60])));
+            Gc::new(mc, RefLock::new((0..COUNT).map(slot).collect()))
+        });
+        // Collect slowly, so that there are a lot of changes in the middle of it
+        arena.metrics().set_pacing(
+            Pacing::default()
+                .with_min_sleep(0)
+                .with_pause_factor(0.1)
+                .with_timing_factor(1.5),
+        );
+
+        let mut expected = vec![0; COUNT];
+        for step in 1..2000 {
+            arena.mutate(|mc, root| {
+                for _ in 0..rng.next(8) {
+                    let i = rng.next(COUNT);
+                    expected[i] = step;
+                    if rng.next(2) == 0 {
+                        root.borrow()[i].borrow_mut(mc).0 = Gc::new(mc, Static(step));
+                    } else {
+                        let slot = Gc::new(mc, RefLock::new((Gc::new(mc, Static(step)), [0; 60])));
+                        root.borrow_mut(mc)[i] = slot;
+                    }
+                }
+                // Garbage, which requires more handles
+                for i in 0..rng.next(3) * rng.next(1500) {
+                    Gc::new(mc, Static(i));
+                }
+            });
+            arena.collect_debt();
+            arena.mutate(|_, root| {
+                for (slot, &expected) in root.borrow().iter().zip(&expected) {
+                    assert_eq!(slot.borrow().0 .0, expected);
+                }
+            });
+        }
+    }
+}

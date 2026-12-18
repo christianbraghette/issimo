@@ -259,6 +259,9 @@ pub(crate) struct Context {
     /// of handles that we still have to look at to be sure that there are none.
     gray_scan_remaining: Cell<usize>,
     gray_scan_index: Cell<usize>,
+    /// The number of handles when `gray_scan_remaining` has been set. If it has changed since then, the
+    /// remaining handles are not the next ones anymore.
+    gray_scan_capacity: Cell<usize>,
 }
 
 impl Drop for Context {
@@ -281,6 +284,7 @@ impl Context {
             gray_again: RefCell::new(Vec::new()),
             gray_scan_remaining: Cell::new(0),
             gray_scan_index: Cell::new(0),
+            gray_scan_capacity: Cell::new(0),
         }
     }
 
@@ -337,15 +341,22 @@ impl Context {
         {
             queue.push(gc_box);
         } else {
-            self.gray_scan_remaining
-                .set(self.heap.borrow().handle_capacity());
+            self.start_gray_scan(self.heap.borrow().handle_capacity());
         }
+    }
+
+    fn start_gray_scan(&self, capacity: usize) {
+        self.gray_scan_remaining.set(capacity);
+        self.gray_scan_capacity.set(capacity);
     }
 
     /// Find a gray object which is not in the (empty) gray queues.
     fn scan_gray(&self) -> Option<GcBox> {
         let heap = self.heap.borrow();
         let capacity = heap.handle_capacity();
+        if self.gray_scan_remaining.get() != 0 && self.gray_scan_capacity.get() != capacity {
+            self.start_gray_scan(capacity);
+        }
         while self.gray_scan_remaining.get() != 0 {
             let index = self.gray_scan_index.get() % capacity;
             self.gray_scan_index.set(index + 1);
@@ -354,7 +365,7 @@ impl Context {
             if gc_box.color() == GcColor::Gray {
                 // Do not count this one, so that we only stop after a complete pass over the
                 // handles in which there are no gray objects.
-                self.gray_scan_remaining.set(capacity);
+                self.start_gray_scan(capacity);
                 return Some(gc_box);
             }
             self.gray_scan_remaining
