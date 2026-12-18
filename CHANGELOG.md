@@ -46,6 +46,8 @@ The first version of issimo. These are all changes since it was forked from picc
 
 ### Changed
 
+- The VM is about twice as fast, and simple loops three to four times. `FunctionPrototype::constants` contains
+  `Value`s
 - Floats are converted to strings in the same way as in PUC-Rio Lua, like `3.0` and `1e+15`
 - Numeric `for` loops can't overflow, and check their values before the first iteration
 - Arithmetic on strings that contain integers has an integer as the result, and shifts by a negative number of

@@ -90,7 +90,7 @@ The firmware has to provide:
 | `Lua::load`                  | Source code               | Compiling on the device, needs the `compiler` feature  |
 
 The `compiler` feature is enabled by default. Without it, the ESP32 test firmware was about 90KB smaller
-(around 335KB instead of 425KB).
+(around 345KB instead of 435KB).
 
 ### Bytecode
 
@@ -174,6 +174,22 @@ has finished or the fuel is used up. `Fuel::with_interrupt` also works here.
 **Callbacks** can still run out of memory if they use methods that can't return an error. For large amounts of
 data use `Context::try_build_string`, `Stack::try_reserve`, and `Table::set`. A callback can return
 `CallbackReturn::Retry` to be called again after collecting garbage.
+
+## Speed
+
+  * Firmware is often built with `opt-level = "s"`. The VM is also fast with this, but a higher level for this crate
+    alone may be worth it. It makes the firmware about 75KB larger:
+
+    ```toml
+    [profile.release.package.issimo]
+    opt-level = 3
+    ```
+  * Local variables are much faster than global ones. Use `local` for functions that are called in a loop as well.
+  * `for k, v in pairs(t)` and `ipairs` do not call a function for every iteration, so they are faster than any other
+    iterator.
+  * Calling a Rust function takes longer than calling a Lua function, so do as much as possible in a single call.
+  * Creating tables, closures, and strings is expensive, also because of the garbage collector. Use them again if
+    possible.
 
 ## Differences from other Lua implementations
 

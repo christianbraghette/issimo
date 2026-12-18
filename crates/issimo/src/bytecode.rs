@@ -47,7 +47,7 @@ use crate::{
         FunctionRef, LineNumber, OpCodeLine, RegisterIndex, UpValueDescriptor, UpValueIndex,
         VarCount,
     },
-    Constant, Context, FunctionPrototype, Integer, Number, String,
+    Context, FunctionPrototype, Integer, Number, String, Value,
 };
 
 #[cfg(target_endian = "big")]
@@ -260,11 +260,11 @@ impl Bytecode<'static> {
         loop {
             let function = Function::read(&mut reader).expect("bytecode has been verified");
             let constants = function.constants.iter().map(|&[kind, value]| match kind {
-                CONSTANT_BOOLEAN => Constant::Boolean(value != 0),
-                CONSTANT_INTEGER => Constant::Integer(value as Integer),
-                CONSTANT_NUMBER => Constant::Number(Number::from_bits(value)),
-                CONSTANT_STRING => Constant::String(string(value)),
-                _ => Constant::Nil,
+                CONSTANT_BOOLEAN => Value::Boolean(value != 0),
+                CONSTANT_INTEGER => Value::Integer(value as Integer),
+                CONSTANT_NUMBER => Value::Number(Number::from_bits(value)),
+                CONSTANT_STRING => Value::String(string(value)),
+                _ => Value::Nil,
             });
             let upvalues = function
                 .upvalues
@@ -850,6 +850,7 @@ mod write {
     use alloc::{rc::Rc, vec};
 
     use super::*;
+    use crate::Constant;
     use crate::{
         compiler::{
             compile_chunk, interning::BasicInterner, parse_chunk, CompiledPrototype, HashMap,

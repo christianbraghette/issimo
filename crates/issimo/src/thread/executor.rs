@@ -195,7 +195,9 @@ impl<'gc> Executor<'gc> {
     /// delivered through a separate channel than normal results and cannot be caught by Lua.
     pub fn step(self, ctx: Context<'gc>, fuel: &mut Fuel) -> Result<bool, BadThreadMode> {
         let mut state = self.0.borrow_mut(&ctx);
-        Ok(loop {
+        // The memory usage when there has been enough memory for a callback.
+        let mut probed_usage = 0;
+        Ok('threads: loop {
             let mut top_thread = state.thread_stack.last().copied().unwrap();
             let mut res_thread = None;
             match top_thread.mode() {
@@ -206,7 +208,7 @@ impl<'gc> Executor<'gc> {
                 ThreadMode::Stopped | ThreadMode::Suspended | ThreadMode::Result
                     if state.thread_stack.len() == 1 =>
                 {
-                    break true;
+                    break 'threads true;
                 }
                 ThreadMode::Result => {
                     state.thread_stack.pop();
@@ -257,7 +259,8 @@ impl<'gc> Executor<'gc> {
                 drop(res_state);
             }
 
-            if top_state.mode() == ThreadMode::Normal {
+            // Continue with the same thread for as long as possible.
+            while top_state.mode() == ThreadMode::Normal {
                 fn do_yield<'gc>(
                     ctx: Context<'gc>,
                     thread_stack: &mut vec::Vec<Thread<'gc>, MetricsAlloc<'gc>>,
@@ -331,7 +334,15 @@ impl<'gc> Executor<'gc> {
                     _ => top_state
                         .reserve_frames()
                         .and_then(|_| ctx.ensure_headroom())
-                        .and_then(|_| ctx.probe_memory(Self::MEMORY_HEADROOM)),
+                        .and_then(|_| {
+                            // This has to call the global allocator, so only do it when necessary.
+                            let usage = ctx.metrics().memory_usage();
+                            if usage > probed_usage {
+                                ctx.probe_memory(Self::MEMORY_HEADROOM)?;
+                                probed_usage = usage;
+                            }
+                            Ok(())
+                        }),
                 };
 
                 if has_memory.is_err() {
@@ -607,13 +618,16 @@ impl<'gc> Executor<'gc> {
                         _ => panic!("tried to step invalid frame type"),
                     }
                 }
-            }
 
-            ctx.progress();
-            fuel.consume(Self::FUEL_PER_STEP);
+                ctx.progress();
+                fuel.consume(Self::FUEL_PER_STEP);
 
-            if !fuel.should_continue() {
-                break false;
+                if !fuel.should_continue() {
+                    break 'threads false;
+                }
+                if state.thread_stack.last() != Some(&top_thread) {
+                    break;
+                }
             }
         })
     }

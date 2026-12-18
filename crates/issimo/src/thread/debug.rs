@@ -14,7 +14,7 @@ use crate::{
     types::{LineNumber, RegisterIndex, UpValueIndex},
     userdata::BadUserDataType,
     value::{ByteCounter, ByteWriter},
-    Closure, Constant, Context, Error, FunctionPrototype, Value,
+    Closure, Context, Error, FunctionPrototype, Value,
 };
 
 use super::{thread::Frame, VMError};
@@ -83,7 +83,7 @@ impl<'gc> Position<'gc> {
 
     fn string_constant(&self, index: usize) -> Option<&'gc [u8]> {
         match self.closure.prototype().constants.get(index) {
-            Some(&Constant::String(s)) => Some(s.as_bytes()),
+            Some(&Value::String(s)) => Some(s.as_bytes()),
             _ => None,
         }
     }

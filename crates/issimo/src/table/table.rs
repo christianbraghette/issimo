@@ -127,6 +127,7 @@ impl<'gc> Table<'gc> {
     }
 
     /// Get a value from this table without any automatic type conversion.
+    #[inline]
     pub fn get_raw(self, key: Value<'gc>) -> Value<'gc> {
         self.0.borrow().raw_table.get(key)
     }

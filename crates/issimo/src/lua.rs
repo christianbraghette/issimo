@@ -10,12 +10,14 @@ use issimo_gc::{
 use crate::{
     bytecode::BytecodeError,
     finalizers::Finalizers,
+    meta_ops::MetaMethod,
     stash::{Fetchable, Stashable},
     stdlib::{load_base, load_coroutine, load_math, load_string, load_table},
     string::InternedStringSet,
     thread::BadThreadMode,
-    Closure, Error, ExternError, FromMultiValue, FromValue, Fuel, Interrupt, IntoValue, Registry,
-    RuntimeError, Singleton, StashedClosure, StashedExecutor, String, Table, TypeError, Value,
+    Callback, Closure, Error, ExternError, FromMultiValue, FromValue, Fuel, Interrupt, IntoValue,
+    Registry, RuntimeError, Singleton, StashedClosure, StashedExecutor, String, Table, TypeError,
+    Value,
 };
 
 /// A value representing the main "execution context" of a Lua state.
@@ -96,6 +98,20 @@ impl<'gc> Context<'gc> {
         Root<'gc, S>: Sized + Singleton<'gc> + Collect,
     {
         self.state.registry.singleton::<S>(self)
+    }
+
+    /// The strings `"__index"` and `"__newindex"`, which are used far more often than any others.
+    #[inline]
+    pub(crate) fn index_names(self) -> [String<'gc>; 2] {
+        *self.state.index_names
+    }
+
+    pub(crate) fn iterators(self) -> Iterators<'gc> {
+        self.state.iterators.get()
+    }
+
+    pub(crate) fn set_iterators(self, iterators: Iterators<'gc>) {
+        self.state.iterators.set(&self, iterators);
     }
 
     /// The metatable of all strings, which makes it possible to call methods like `s:len()`.
@@ -590,6 +606,15 @@ enum MemoryState {
     Released,
 }
 
+/// The callbacks returned by `pairs` and `ipairs`. The VM does not have to call these to use them in a
+/// `for` loop.
+#[derive(Copy, Clone, Default, Collect)]
+#[collect(no_drop)]
+pub(crate) struct Iterators<'gc> {
+    pub next: Option<Callback<'gc>>,
+    pub ipairs: Option<Callback<'gc>>,
+}
+
 #[derive(Copy, Clone, Collect)]
 #[collect(no_drop)]
 struct State<'gc> {
@@ -600,6 +625,8 @@ struct State<'gc> {
     memory_state: Gc<'gc, Cell<MemoryState>>,
     memory_error: Gc<'gc, RuntimeError>,
     string_metatable: Gc<'gc, Lock<Option<Table<'gc>>>>,
+    iterators: Gc<'gc, Lock<Iterators<'gc>>>,
+    index_names: Gc<'gc, [String<'gc>; 2]>,
     #[cfg(feature = "compiler")]
     max_nesting: Gc<'gc, Cell<usize>>,
 }
@@ -617,6 +644,12 @@ impl<'gc> State<'gc> {
             memory_state: Gc::new_static(mc, Cell::new(MemoryState::Normal)),
             memory_error: Gc::new(mc, RuntimeError::new(mc.metrics().out_of_memory())),
             string_metatable: Gc::new(mc, Lock::new(None)),
+            iterators: Gc::new(mc, Lock::new(Iterators::default())),
+            index_names: Gc::new(
+                mc,
+                [MetaMethod::Index, MetaMethod::NewIndex]
+                    .map(|m| strings.intern_static(mc, m.name().as_bytes())),
+            ),
             #[cfg(feature = "compiler")]
             max_nesting: Gc::new_static(mc, Cell::new(DEFAULT_MAX_NESTING)),
         }

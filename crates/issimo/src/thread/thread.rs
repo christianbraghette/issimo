@@ -547,7 +547,9 @@ impl<'gc> ThreadState<'gc> {
                 } else {
                     0
                 };
-                self.stack[bottom..].rotate_right(var_params);
+                if var_params > 0 {
+                    self.stack[bottom..].rotate_right(var_params);
+                }
                 let base = bottom + var_params;
 
                 self.stack.resize(base + stack_size, Value::Nil);
@@ -656,7 +658,17 @@ impl<'gc> ThreadState<'gc> {
         }
     }
 
+    #[inline]
     pub(super) fn close_upvalues(&mut self, mc: &Mutation<'gc>, bottom: usize) {
+        // They are sorted, so it is enough to look at the last one.
+        if let Some(&last) = self.open_upvalues.last() {
+            if open_upvalue_ind(last) >= bottom {
+                self.close_open_upvalues(mc, bottom);
+            }
+        }
+    }
+
+    fn close_open_upvalues(&mut self, mc: &Mutation<'gc>, bottom: usize) {
         let start = match self
             .open_upvalues
             .binary_search_by(|&u| open_upvalue_ind(u).cmp(&bottom))
@@ -760,6 +772,11 @@ pub(super) struct LuaFrame<'gc, 'a> {
 impl<'gc, 'a> LuaFrame<'gc, 'a> {
     const FUEL_PER_CALL: i32 = 4;
     const FUEL_PER_ITEM: i32 = 1;
+
+    #[inline]
+    pub(super) fn is_lua(&self) -> bool {
+        matches!(self.state.frames.last(), Some(Frame::Lua { .. }))
+    }
 
     // Returns the active closure for this Lua frame
     pub(super) fn closure(&self) -> Closure<'gc> {
@@ -977,12 +994,16 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
     /// Call the function at the given register with the given arguments. On return, results will be
     /// placed starting at the function register.
     pub(super) fn call_function(
-        self,
+        &mut self,
         ctx: Context<'gc>,
         func: RegisterIndex,
         args: VarCount,
         returns: VarCount,
     ) -> Result<(), VMError> {
+        if self.call_closure(ctx, func, args, returns)? {
+            return Ok(());
+        }
+
         // Nothing can be modified before this, as this instruction may be executed again.
         let call = meta_ops::call(ctx, self.state.stack[self.state.register_index(func)])?;
         self.state.reserve_call(&ctx, call, 0)?;
@@ -1014,7 +1035,11 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
         self.fuel
             .consume(count_fuel(Self::FUEL_PER_ITEM, arg_count));
 
-        self.state.stack.remove(function_index);
+        // Move the arguments to the place of the function
+        self.state.stack.copy_within(
+            function_index + 1..function_index + 1 + arg_count,
+            function_index,
+        );
         self.state.stack.truncate(function_index + arg_count);
 
         self.state.push_call(function_index, call);
@@ -1022,11 +1047,141 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
         Ok(())
     }
 
+    /// The most common case of `call_function`: a Lua function that is called with a constant number of
+    /// arguments, and not more than it has parameters. Returns false if this is something else.
+    #[inline]
+    fn call_closure(
+        &mut self,
+        ctx: Context<'gc>,
+        func: RegisterIndex,
+        args: VarCount,
+        returns: VarCount,
+    ) -> Result<bool, VMError> {
+        let state = &mut *self.state;
+        let Some(&mut Frame::Lua {
+            base,
+            is_variable: false,
+            ..
+        }) = state.frames.last_mut()
+        else {
+            return Ok(false);
+        };
+        let bottom = base + func.0 as usize;
+        let (Value::Function(Function::Closure(closure)), Some(arg_count)) =
+            (state.stack[bottom], args.to_constant())
+        else {
+            return Ok(false);
+        };
+        let proto = closure.prototype();
+        if arg_count > proto.fixed_params {
+            return Ok(false);
+        }
+        let arg_count = arg_count as usize;
+        let stack_size = proto.stack_size as usize;
+        // The bytecode verifier checks this
+        let end = bottom + stack_size.max(arg_count);
+
+        // Nothing can be modified before this, as this instruction may be executed again.
+        ctx.ensure_headroom()?;
+        state.reserve_frames()?;
+        state.reserve_stack(stack_size)?;
+
+        if let Some(Frame::Lua {
+            expected_return, ..
+        }) = state.frames.last_mut()
+        {
+            *expected_return = Some(LuaReturn::Normal(returns));
+        }
+        self.fuel
+            .consume(Self::FUEL_PER_CALL + Self::FUEL_PER_ITEM * arg_count as i32);
+
+        // Move the arguments to the place of the function
+        state
+            .stack
+            .copy_within(bottom + 1..bottom + 1 + arg_count, bottom);
+        if state.stack.len() >= end {
+            state.stack.truncate(end);
+            state.stack[bottom + arg_count..].fill(Value::Nil);
+        } else {
+            state.stack[bottom + arg_count..].fill(Value::Nil);
+            state.stack.resize(end, Value::Nil);
+        }
+        state.frames.push(Frame::Lua {
+            bottom,
+            closure,
+            base: bottom,
+            is_variable: false,
+            pc: 0,
+            stack_size,
+            expected_return: None,
+        });
+        Ok(true)
+    }
+
+    /// The most common case of `return_upper`: a constant number of values is returned to a Lua function
+    /// that expects a constant number of them. Returns false if this is something else.
+    #[inline]
+    fn return_to_closure(
+        &mut self,
+        mc: &Mutation<'gc>,
+        start: RegisterIndex,
+        count: VarCount,
+    ) -> bool {
+        let state = &mut *self.state;
+        let [.., Frame::Lua {
+            expected_return,
+            base: upper_base,
+            stack_size: upper_stack_size,
+            is_variable: upper_is_variable,
+            ..
+        }, Frame::Lua {
+            bottom,
+            base,
+            is_variable: false,
+            ..
+        }] = &mut state.frames[..]
+        else {
+            return false;
+        };
+        let (Some(LuaReturn::Normal(expected)), Some(count)) =
+            (*expected_return, count.to_constant())
+        else {
+            return false;
+        };
+        let Some(expected) = expected.to_constant() else {
+            return false;
+        };
+        let (count, expected) = (count as usize, expected as usize);
+        let (bottom, start) = (*bottom, *base + start.0 as usize);
+        let upper_end = *upper_base + *upper_stack_size;
+        *expected_return = None;
+        *upper_is_variable = false;
+
+        self.fuel
+            .consume(Self::FUEL_PER_CALL + Self::FUEL_PER_ITEM * count as i32);
+        state.close_upvalues(mc, bottom);
+        state.frames.pop();
+
+        let copied = count.min(expected);
+        state.stack.copy_within(start..start + copied, bottom);
+        let unused = bottom + copied;
+        if state.stack.len() >= upper_end {
+            state.stack.truncate(upper_end);
+            if let Some(unused) = state.stack.get_mut(unused..) {
+                unused.fill(Value::Nil);
+            }
+        } else {
+            state.stack[unused..].fill(Value::Nil);
+            state.stack.resize(upper_end, Value::Nil);
+        }
+        true
+    }
+
     /// Calls the function at the given index with a constant number of arguments without
     /// invalidating the function, its arguments, and the next register after them. Returns are placed after
     /// those, and all registers past this are invalidated as normal.
     pub(super) fn call_function_keep(
-        self,
+        &mut self,
         ctx: Context<'gc>,
         func: RegisterIndex,
         arg_count: u8,
@@ -1079,7 +1234,7 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
     ///
     /// Nothing at all in the frame is invalidated, other than optionally placing the return value.
     pub(super) fn call_meta_function(
-        self,
+        &mut self,
         ctx: Context<'gc>,
         func: Function<'gc>,
         args: &[Value<'gc>],
@@ -1122,7 +1277,7 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
     /// Tail-call the function at the given register with the given arguments. Pops the current Lua
     /// frame, pushing a new frame for the given function.
     pub(super) fn tail_call_function(
-        self,
+        &mut self,
         ctx: Context<'gc>,
         func: RegisterIndex,
         args: VarCount,
@@ -1196,11 +1351,15 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
 
     /// Return to the upper frame with results starting at the given register index.
     pub(super) fn return_upper(
-        self,
+        &mut self,
         mc: &Mutation<'gc>,
         start: RegisterIndex,
         count: VarCount,
     ) -> Result<(), VMError> {
+        if self.return_to_closure(mc, start, count) {
+            return Ok(());
+        }
+
         let Some(Frame::Lua {
             bottom,
             base,

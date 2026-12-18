@@ -258,6 +258,7 @@ impl<'gc> RawTable<'gc> {
         Ok(this)
     }
 
+    #[inline]
     pub fn get(&self, key: Value<'gc>) -> Value<'gc> {
         if let Value::String(s) = key {
             return self.get_key(CanonicalKey::String(s));
@@ -275,7 +276,34 @@ impl<'gc> RawTable<'gc> {
         }
     }
 
+    /// Change the value of an entry which already exists. Does nothing if there is none, and returns false.
+    #[inline]
+    pub(crate) fn replace(&mut self, key: Value<'gc>, value: Value<'gc>) -> bool {
+        if let Some(v) = to_array_index(key).and_then(|i| self.array.get_mut(i)) {
+            if v.is_nil() {
+                return false;
+            }
+            *v = value;
+            return true;
+        }
+        // The key must be changed when an entry is removed, which is done by `set`.
+        if value.is_nil() {
+            return false;
+        }
+        let Ok(key) = CanonicalKey::new(key) else {
+            return false;
+        };
+        match self.find(key) {
+            Some(i) if !self.nodes[i].value.is_nil() => {
+                self.nodes[i].value = value;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Get a value from the map part of the table.
+    #[inline]
     fn get_key(&self, key: CanonicalKey<'gc>) -> Value<'gc> {
         match self.find(key) {
             Some(i) => self.nodes[i].value,

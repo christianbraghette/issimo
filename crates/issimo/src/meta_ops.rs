@@ -7,7 +7,7 @@ use thiserror::Error;
 use crate::async_callback::{AsyncSequence, Locals};
 use crate::{async_sequence, SequenceReturn, Stack};
 use crate::{
-    num::integer_eq_number,
+    num::{integer_eq_number, IntegerDigits},
     table::{InvalidTableKey, TableError},
     value::{intern_display, ByteCounter, ByteWriter},
     Callback, CallbackReturn, Context, Function, Integer, IntoValue, String, Table, Value,
@@ -114,7 +114,11 @@ impl MetaMethod {
 
 impl<'gc> IntoValue<'gc> for MetaMethod {
     fn into_value(self, ctx: Context<'gc>) -> Value<'gc> {
-        self.name().into_value(ctx)
+        match self {
+            MetaMethod::Index => ctx.index_names()[0].into(),
+            MetaMethod::NewIndex => ctx.index_names()[1].into(),
+            _ => self.name().into_value(ctx),
+        }
     }
 }
 
@@ -382,10 +386,17 @@ pub fn new_index<'gc>(
     let idx = loop {
         let idx = match table {
             Value::Table(table) => {
-                let v = table.get_value(ctx, key);
-                if !v.is_nil() {
-                    // If the value is present in the table, then we do not invoke the metamethod.
-                    table.set_raw(&ctx, key, value)?;
+                // If the value is present in the table, then we do not invoke the metamethod.
+                if table
+                    .into_inner()
+                    .borrow_mut(&ctx)
+                    .raw_table
+                    .replace(key, value)
+                    || (value.is_nil() && !table.get_raw(key).is_nil())
+                {
+                    if value.is_nil() {
+                        table.set_raw(&ctx, key, value)?;
+                    }
                     return Ok(None);
                 }
 
@@ -509,6 +520,7 @@ pub fn tostring<'gc>(
     let name = metatable(ctx, v).map(|mt| mt.get_value(ctx, "__name"));
     Ok(MetaResult::Value(match (v, name) {
         (Value::String(_), _) => v,
+        (Value::Integer(_), _) => v.into_string(ctx).map_or(Value::Nil, Value::String),
         (Value::Table(t), Some(Value::String(name))) => {
             let id = Gc::id(t.into_inner());
             intern_display(ctx, format_args!("{}: {id:p}", name.display_lossy())).into()
@@ -650,6 +662,7 @@ fn meta_unary_metaop<'gc>(
     }))
 }
 
+#[inline(never)]
 pub fn add<'gc>(
     ctx: Context<'gc>,
     lhs: Value<'gc>,
@@ -660,6 +673,7 @@ pub fn add<'gc>(
     })
 }
 
+#[inline(never)]
 pub fn subtract<'gc>(
     ctx: Context<'gc>,
     lhs: Value<'gc>,
@@ -670,6 +684,7 @@ pub fn subtract<'gc>(
     })
 }
 
+#[inline(never)]
 pub fn multiply<'gc>(
     ctx: Context<'gc>,
     lhs: Value<'gc>,
@@ -680,6 +695,7 @@ pub fn multiply<'gc>(
     })
 }
 
+#[inline(never)]
 pub fn float_divide<'gc>(
     ctx: Context<'gc>,
     lhs: Value<'gc>,
@@ -690,6 +706,7 @@ pub fn float_divide<'gc>(
     })
 }
 
+#[inline(never)]
 pub fn floor_divide<'gc>(
     ctx: Context<'gc>,
     lhs: Value<'gc>,
@@ -700,6 +717,7 @@ pub fn floor_divide<'gc>(
     })
 }
 
+#[inline(never)]
 pub fn modulo<'gc>(
     ctx: Context<'gc>,
     lhs: Value<'gc>,
@@ -710,6 +728,7 @@ pub fn modulo<'gc>(
     })
 }
 
+#[inline(never)]
 pub fn exponentiate<'gc>(
     ctx: Context<'gc>,
     lhs: Value<'gc>,
@@ -788,6 +807,7 @@ pub fn shift_right<'gc>(
     })
 }
 
+#[inline(never)]
 pub fn less_than<'gc>(
     ctx: Context<'gc>,
     lhs: Value<'gc>,
@@ -798,6 +818,7 @@ pub fn less_than<'gc>(
     })
 }
 
+#[inline(never)]
 pub fn less_equal<'gc>(
     ctx: Context<'gc>,
     lhs: Value<'gc>,
@@ -845,7 +866,8 @@ fn concat_strings<'gc>(
     for value in values {
         let value_len = match value {
             Value::String(s) => s.as_bytes().len(),
-            Value::Integer(_) | Value::Number(_) => {
+            &Value::Integer(i) => IntegerDigits::new(i).as_bytes().len(),
+            Value::Number(_) => {
                 let mut counter = ByteCounter(0);
                 write!(counter, "{}", value.display())
                     .map_err(|_| MetaOperatorError::ConcatOverflow)?;
@@ -869,6 +891,7 @@ fn concat_strings<'gc>(
             }
             match value {
                 Value::String(s) => writer.write_bytes(s.as_bytes()),
+                &Value::Integer(i) => writer.write_bytes(IntegerDigits::new(i).as_bytes()),
                 value => write!(writer, "{}", value.display()).unwrap(),
             }
         }

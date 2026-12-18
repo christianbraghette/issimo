@@ -301,6 +301,462 @@ pub enum Operation {
     },
 }
 
+/// The value of the lowest byte of an [`OpCode`] for every type of operation, which can be used as a pattern.
+macro_rules! tag {
+    (Move) => {
+        0x00
+    };
+    (MarkClose) => {
+        0x19
+    };
+    (LoadConstant) => {
+        0x01
+    };
+    (LoadBool) => {
+        0x02
+    };
+    (LoadNil) => {
+        0x03
+    };
+    (NewTable) => {
+        0x04
+    };
+    (SetList) => {
+        0x05
+    };
+    (Call) => {
+        0x06
+    };
+    (TailCall) => {
+        0x07
+    };
+    (Return) => {
+        0x08
+    };
+    (VarArgs) => {
+        0x09
+    };
+    (Jump) => {
+        0x0a
+    };
+    (Test) => {
+        0x0b
+    };
+    (TestSet) => {
+        0x0c
+    };
+    (Closure) => {
+        0x0d
+    };
+    (NumericForPrep) => {
+        0x0e
+    };
+    (NumericForLoop) => {
+        0x0f
+    };
+    (GenericForCall) => {
+        0x10
+    };
+    (GenericForLoop) => {
+        0x11
+    };
+    (Concat) => {
+        0x12
+    };
+    (GetUpValue) => {
+        0x13
+    };
+    (SetUpValue) => {
+        0x14
+    };
+    (Length) => {
+        0x15
+    };
+    (Not) => {
+        0x16
+    };
+    (Minus) => {
+        0x17
+    };
+    (BitNot) => {
+        0x18
+    };
+    (GetTable) => {
+        0x20 | 0x22
+    };
+    (GetUpTable) => {
+        0x24 | 0x26
+    };
+    (Method) => {
+        0x28 | 0x2a
+    };
+    (SetTable) => {
+        0x2c..=0x2f
+    };
+    (SetUpTable) => {
+        0x30..=0x33
+    };
+    (Eq) => {
+        0x34..=0x37
+    };
+    (Less) => {
+        0x38..=0x3b
+    };
+    (LessEq) => {
+        0x3c..=0x3f
+    };
+    (Add) => {
+        0x40..=0x43
+    };
+    (Sub) => {
+        0x44..=0x47
+    };
+    (Mul) => {
+        0x48..=0x4b
+    };
+    (Div) => {
+        0x4c..=0x4f
+    };
+    (IDiv) => {
+        0x50..=0x53
+    };
+    (Mod) => {
+        0x54..=0x57
+    };
+    (Pow) => {
+        0x58..=0x5b
+    };
+    (BitAnd) => {
+        0x5c..=0x5f
+    };
+    (BitOr) => {
+        0x60..=0x63
+    };
+    (BitXor) => {
+        0x64..=0x67
+    };
+    (ShiftLeft) => {
+        0x68..=0x6b
+    };
+    (ShiftRight) => {
+        0x6c..=0x6f
+    };
+}
+
+/// Convert an [`OpCode`] that is known to have a certain type into an [`Operation`].
+macro_rules! operation {
+    (Move, $raw:expr) => {
+        $crate::opcode::Operation::Move {
+            dest: $crate::types::RegisterIndex($raw.operands().a),
+            source: $crate::types::RegisterIndex($raw.operands().b),
+        }
+    };
+    (MarkClose, $raw:expr) => {
+        $crate::opcode::Operation::MarkClose {
+            value: $crate::types::RegisterIndex($raw.operands().a),
+            name: $crate::types::ConstantIndex16($raw.wide_operand()),
+        }
+    };
+    (LoadConstant, $raw:expr) => {
+        $crate::opcode::Operation::LoadConstant {
+            dest: $crate::types::RegisterIndex($raw.operands().a),
+            constant: $crate::types::ConstantIndex16($raw.wide_operand()),
+        }
+    };
+    (LoadBool, $raw:expr) => {
+        $crate::opcode::Operation::LoadBool {
+            dest: $crate::types::RegisterIndex($raw.operands().a),
+            value: $raw.operands().b != 0,
+            skip_next: $raw.operands().c != 0,
+        }
+    };
+    (LoadNil, $raw:expr) => {
+        $crate::opcode::Operation::LoadNil {
+            dest: $crate::types::RegisterIndex($raw.operands().a),
+            count: $raw.operands().b,
+        }
+    };
+    (NewTable, $raw:expr) => {
+        $crate::opcode::Operation::NewTable {
+            dest: $crate::types::RegisterIndex($raw.operands().a),
+            array_size: $raw.operands().b,
+            map_size: $raw.operands().c,
+        }
+    };
+    (SetList, $raw:expr) => {
+        $crate::opcode::Operation::SetList {
+            base: $crate::types::RegisterIndex($raw.operands().a),
+            count: $crate::types::VarCount::from_u8($raw.operands().b),
+        }
+    };
+    (Call, $raw:expr) => {
+        $crate::opcode::Operation::Call {
+            func: $crate::types::RegisterIndex($raw.operands().a),
+            args: $crate::types::VarCount::from_u8($raw.operands().b),
+            returns: $crate::types::VarCount::from_u8($raw.operands().c),
+        }
+    };
+    (TailCall, $raw:expr) => {
+        $crate::opcode::Operation::TailCall {
+            func: $crate::types::RegisterIndex($raw.operands().a),
+            args: $crate::types::VarCount::from_u8($raw.operands().b),
+        }
+    };
+    (Return, $raw:expr) => {
+        $crate::opcode::Operation::Return {
+            start: $crate::types::RegisterIndex($raw.operands().a),
+            count: $crate::types::VarCount::from_u8($raw.operands().b),
+        }
+    };
+    (VarArgs, $raw:expr) => {
+        $crate::opcode::Operation::VarArgs {
+            dest: $crate::types::RegisterIndex($raw.operands().a),
+            count: $crate::types::VarCount::from_u8($raw.operands().b),
+        }
+    };
+    (Jump, $raw:expr) => {
+        $crate::opcode::Operation::Jump {
+            close_upvalues: $crate::types::Opt254::from_raw($raw.operands().a),
+            offset: $raw.wide_operand() as i16,
+        }
+    };
+    (Test, $raw:expr) => {
+        $crate::opcode::Operation::Test {
+            value: $crate::types::RegisterIndex($raw.operands().a),
+            is_true: $raw.operands().b != 0,
+        }
+    };
+    (TestSet, $raw:expr) => {
+        $crate::opcode::Operation::TestSet {
+            dest: $crate::types::RegisterIndex($raw.operands().a),
+            value: $crate::types::RegisterIndex($raw.operands().b),
+            is_true: $raw.operands().c != 0,
+        }
+    };
+    (Closure, $raw:expr) => {
+        $crate::opcode::Operation::Closure {
+            dest: $crate::types::RegisterIndex($raw.operands().a),
+            proto: $crate::types::PrototypeIndex($raw.operands().b),
+        }
+    };
+    (NumericForPrep, $raw:expr) => {
+        $crate::opcode::Operation::NumericForPrep {
+            base: $crate::types::RegisterIndex($raw.operands().a),
+            jump: $raw.wide_operand() as i16,
+        }
+    };
+    (NumericForLoop, $raw:expr) => {
+        $crate::opcode::Operation::NumericForLoop {
+            base: $crate::types::RegisterIndex($raw.operands().a),
+            jump: $raw.wide_operand() as i16,
+        }
+    };
+    (GenericForCall, $raw:expr) => {
+        $crate::opcode::Operation::GenericForCall {
+            base: $crate::types::RegisterIndex($raw.operands().a),
+            var_count: $raw.operands().b,
+        }
+    };
+    (GenericForLoop, $raw:expr) => {
+        $crate::opcode::Operation::GenericForLoop {
+            base: $crate::types::RegisterIndex($raw.operands().a),
+            jump: $raw.wide_operand() as i16,
+        }
+    };
+    (Concat, $raw:expr) => {
+        $crate::opcode::Operation::Concat {
+            dest: $crate::types::RegisterIndex($raw.operands().a),
+            source: $crate::types::RegisterIndex($raw.operands().b),
+            count: $raw.operands().c,
+        }
+    };
+    (GetUpValue, $raw:expr) => {
+        $crate::opcode::Operation::GetUpValue {
+            dest: $crate::types::RegisterIndex($raw.operands().a),
+            source: $crate::types::UpValueIndex($raw.operands().b),
+        }
+    };
+    (SetUpValue, $raw:expr) => {
+        $crate::opcode::Operation::SetUpValue {
+            dest: $crate::types::UpValueIndex($raw.operands().a),
+            source: $crate::types::RegisterIndex($raw.operands().b),
+        }
+    };
+    (Length, $raw:expr) => {
+        $crate::opcode::Operation::Length {
+            dest: $crate::types::RegisterIndex($raw.operands().a),
+            source: $crate::types::RegisterIndex($raw.operands().b),
+        }
+    };
+    (Not, $raw:expr) => {
+        $crate::opcode::Operation::Not {
+            dest: $crate::types::RegisterIndex($raw.operands().a),
+            source: $crate::types::RegisterIndex($raw.operands().b),
+        }
+    };
+    (Minus, $raw:expr) => {
+        $crate::opcode::Operation::Minus {
+            dest: $crate::types::RegisterIndex($raw.operands().a),
+            source: $crate::types::RegisterIndex($raw.operands().b),
+        }
+    };
+    (BitNot, $raw:expr) => {
+        $crate::opcode::Operation::BitNot {
+            dest: $crate::types::RegisterIndex($raw.operands().a),
+            source: $crate::types::RegisterIndex($raw.operands().b),
+        }
+    };
+    (GetTable, $raw:expr) => {
+        $crate::opcode::Operation::GetTable {
+            dest: $crate::types::RegisterIndex($raw.operands().a),
+            table: $crate::types::RegisterIndex($raw.operands().b),
+            key: $raw.rc(2, $raw.operands().c),
+        }
+    };
+    (GetUpTable, $raw:expr) => {
+        $crate::opcode::Operation::GetUpTable {
+            dest: $crate::types::RegisterIndex($raw.operands().a),
+            table: $crate::types::UpValueIndex($raw.operands().b),
+            key: $raw.rc(2, $raw.operands().c),
+        }
+    };
+    (Method, $raw:expr) => {
+        $crate::opcode::Operation::Method {
+            base: $crate::types::RegisterIndex($raw.operands().a),
+            table: $crate::types::RegisterIndex($raw.operands().b),
+            key: $raw.rc(2, $raw.operands().c),
+        }
+    };
+    (SetTable, $raw:expr) => {
+        $crate::opcode::Operation::SetTable {
+            table: $crate::types::RegisterIndex($raw.operands().a),
+            key: $raw.rc(1, $raw.operands().b),
+            value: $raw.rc(2, $raw.operands().c),
+        }
+    };
+    (SetUpTable, $raw:expr) => {
+        $crate::opcode::Operation::SetUpTable {
+            table: $crate::types::UpValueIndex($raw.operands().a),
+            key: $raw.rc(1, $raw.operands().b),
+            value: $raw.rc(2, $raw.operands().c),
+        }
+    };
+    (Eq, $raw:expr) => {
+        $crate::opcode::Operation::Eq {
+            skip_if: $raw.operands().a != 0,
+            left: $raw.rc(1, $raw.operands().b),
+            right: $raw.rc(2, $raw.operands().c),
+        }
+    };
+    (Less, $raw:expr) => {
+        $crate::opcode::Operation::Less {
+            skip_if: $raw.operands().a != 0,
+            left: $raw.rc(1, $raw.operands().b),
+            right: $raw.rc(2, $raw.operands().c),
+        }
+    };
+    (LessEq, $raw:expr) => {
+        $crate::opcode::Operation::LessEq {
+            skip_if: $raw.operands().a != 0,
+            left: $raw.rc(1, $raw.operands().b),
+            right: $raw.rc(2, $raw.operands().c),
+        }
+    };
+    (Add, $raw:expr) => {
+        $crate::opcode::Operation::Add {
+            dest: $crate::types::RegisterIndex($raw.operands().a),
+            left: $raw.rc(1, $raw.operands().b),
+            right: $raw.rc(2, $raw.operands().c),
+        }
+    };
+    (Sub, $raw:expr) => {
+        $crate::opcode::Operation::Sub {
+            dest: $crate::types::RegisterIndex($raw.operands().a),
+            left: $raw.rc(1, $raw.operands().b),
+            right: $raw.rc(2, $raw.operands().c),
+        }
+    };
+    (Mul, $raw:expr) => {
+        $crate::opcode::Operation::Mul {
+            dest: $crate::types::RegisterIndex($raw.operands().a),
+            left: $raw.rc(1, $raw.operands().b),
+            right: $raw.rc(2, $raw.operands().c),
+        }
+    };
+    (Div, $raw:expr) => {
+        $crate::opcode::Operation::Div {
+            dest: $crate::types::RegisterIndex($raw.operands().a),
+            left: $raw.rc(1, $raw.operands().b),
+            right: $raw.rc(2, $raw.operands().c),
+        }
+    };
+    (IDiv, $raw:expr) => {
+        $crate::opcode::Operation::IDiv {
+            dest: $crate::types::RegisterIndex($raw.operands().a),
+            left: $raw.rc(1, $raw.operands().b),
+            right: $raw.rc(2, $raw.operands().c),
+        }
+    };
+    (Mod, $raw:expr) => {
+        $crate::opcode::Operation::Mod {
+            dest: $crate::types::RegisterIndex($raw.operands().a),
+            left: $raw.rc(1, $raw.operands().b),
+            right: $raw.rc(2, $raw.operands().c),
+        }
+    };
+    (Pow, $raw:expr) => {
+        $crate::opcode::Operation::Pow {
+            dest: $crate::types::RegisterIndex($raw.operands().a),
+            left: $raw.rc(1, $raw.operands().b),
+            right: $raw.rc(2, $raw.operands().c),
+        }
+    };
+    (BitAnd, $raw:expr) => {
+        $crate::opcode::Operation::BitAnd {
+            dest: $crate::types::RegisterIndex($raw.operands().a),
+            left: $raw.rc(1, $raw.operands().b),
+            right: $raw.rc(2, $raw.operands().c),
+        }
+    };
+    (BitOr, $raw:expr) => {
+        $crate::opcode::Operation::BitOr {
+            dest: $crate::types::RegisterIndex($raw.operands().a),
+            left: $raw.rc(1, $raw.operands().b),
+            right: $raw.rc(2, $raw.operands().c),
+        }
+    };
+    (BitXor, $raw:expr) => {
+        $crate::opcode::Operation::BitXor {
+            dest: $crate::types::RegisterIndex($raw.operands().a),
+            left: $raw.rc(1, $raw.operands().b),
+            right: $raw.rc(2, $raw.operands().c),
+        }
+    };
+    (ShiftLeft, $raw:expr) => {
+        $crate::opcode::Operation::ShiftLeft {
+            dest: $crate::types::RegisterIndex($raw.operands().a),
+            left: $raw.rc(1, $raw.operands().b),
+            right: $raw.rc(2, $raw.operands().c),
+        }
+    };
+    (ShiftRight, $raw:expr) => {
+        $crate::opcode::Operation::ShiftRight {
+            dest: $crate::types::RegisterIndex($raw.operands().a),
+            left: $raw.rc(1, $raw.operands().b),
+            right: $raw.rc(2, $raw.operands().c),
+        }
+    };
+}
+
+pub(crate) use {operation, tag};
+
+#[derive(Copy, Clone)]
+pub(crate) struct Operands {
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+}
+
 /// An [`Operation`] encoded as 32 bits.
 ///
 /// From the lowest to the highest byte, this contains a tag for the type of operation and up to three
@@ -533,7 +989,7 @@ impl OpCode {
     /// # Panics
     ///
     /// Panics if this is not a valid operation.
-    #[inline]
+    #[inline(always)]
     pub fn decode(self) -> Operation {
         match self.try_decode() {
             Some(operation) => operation,
@@ -541,229 +997,82 @@ impl OpCode {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn try_decode(self) -> Option<Operation> {
-        let [tag, a, b, c] = self.0.to_le_bytes();
-        let bc = (self.0 >> 16) as u16;
-        let rc = |operand: u8, index: u8| {
-            if tag & (1 << (operand - 1)) != 0 {
-                RCIndex::Constant(ConstantIndex8(index))
-            } else {
-                RCIndex::Register(RegisterIndex(index))
-            }
-        };
-
-        Some(match tag {
-            0x00 => Operation::Move {
-                dest: RegisterIndex(a),
-                source: RegisterIndex(b),
-            },
-            0x19 => Operation::MarkClose {
-                value: RegisterIndex(a),
-                name: ConstantIndex16(bc),
-            },
-            0x01 => Operation::LoadConstant {
-                dest: RegisterIndex(a),
-                constant: ConstantIndex16(bc),
-            },
-            0x02 => Operation::LoadBool {
-                dest: RegisterIndex(a),
-                value: b != 0,
-                skip_next: c != 0,
-            },
-            0x03 => Operation::LoadNil {
-                dest: RegisterIndex(a),
-                count: b,
-            },
-            0x04 => Operation::NewTable {
-                dest: RegisterIndex(a),
-                array_size: b,
-                map_size: c,
-            },
-            0x05 => Operation::SetList {
-                base: RegisterIndex(a),
-                count: VarCount::from_u8(b),
-            },
-            0x06 => Operation::Call {
-                func: RegisterIndex(a),
-                args: VarCount::from_u8(b),
-                returns: VarCount::from_u8(c),
-            },
-            0x07 => Operation::TailCall {
-                func: RegisterIndex(a),
-                args: VarCount::from_u8(b),
-            },
-            0x08 => Operation::Return {
-                start: RegisterIndex(a),
-                count: VarCount::from_u8(b),
-            },
-            0x09 => Operation::VarArgs {
-                dest: RegisterIndex(a),
-                count: VarCount::from_u8(b),
-            },
-            0x0a => Operation::Jump {
-                close_upvalues: Opt254::from_raw(a),
-                offset: bc as i16,
-            },
-            0x0b => Operation::Test {
-                value: RegisterIndex(a),
-                is_true: b != 0,
-            },
-            0x0c => Operation::TestSet {
-                dest: RegisterIndex(a),
-                value: RegisterIndex(b),
-                is_true: c != 0,
-            },
-            0x0d => Operation::Closure {
-                dest: RegisterIndex(a),
-                proto: PrototypeIndex(b),
-            },
-            0x0e => Operation::NumericForPrep {
-                base: RegisterIndex(a),
-                jump: bc as i16,
-            },
-            0x0f => Operation::NumericForLoop {
-                base: RegisterIndex(a),
-                jump: bc as i16,
-            },
-            0x10 => Operation::GenericForCall {
-                base: RegisterIndex(a),
-                var_count: b,
-            },
-            0x11 => Operation::GenericForLoop {
-                base: RegisterIndex(a),
-                jump: bc as i16,
-            },
-            0x12 => Operation::Concat {
-                dest: RegisterIndex(a),
-                source: RegisterIndex(b),
-                count: c,
-            },
-            0x13 => Operation::GetUpValue {
-                dest: RegisterIndex(a),
-                source: UpValueIndex(b),
-            },
-            0x14 => Operation::SetUpValue {
-                dest: UpValueIndex(a),
-                source: RegisterIndex(b),
-            },
-            0x15 => Operation::Length {
-                dest: RegisterIndex(a),
-                source: RegisterIndex(b),
-            },
-            0x16 => Operation::Not {
-                dest: RegisterIndex(a),
-                source: RegisterIndex(b),
-            },
-            0x17 => Operation::Minus {
-                dest: RegisterIndex(a),
-                source: RegisterIndex(b),
-            },
-            0x18 => Operation::BitNot {
-                dest: RegisterIndex(a),
-                source: RegisterIndex(b),
-            },
-            0x20 | 0x22 => Operation::GetTable {
-                dest: RegisterIndex(a),
-                table: RegisterIndex(b),
-                key: rc(2, c),
-            },
-            0x24 | 0x26 => Operation::GetUpTable {
-                dest: RegisterIndex(a),
-                table: UpValueIndex(b),
-                key: rc(2, c),
-            },
-            0x28 | 0x2a => Operation::Method {
-                base: RegisterIndex(a),
-                table: RegisterIndex(b),
-                key: rc(2, c),
-            },
-            0x2c..=0x2f => Operation::SetTable {
-                table: RegisterIndex(a),
-                key: rc(1, b),
-                value: rc(2, c),
-            },
-            0x30..=0x33 => Operation::SetUpTable {
-                table: UpValueIndex(a),
-                key: rc(1, b),
-                value: rc(2, c),
-            },
-            0x34..=0x37 => Operation::Eq {
-                skip_if: a != 0,
-                left: rc(1, b),
-                right: rc(2, c),
-            },
-            0x38..=0x3b => Operation::Less {
-                skip_if: a != 0,
-                left: rc(1, b),
-                right: rc(2, c),
-            },
-            0x3c..=0x3f => Operation::LessEq {
-                skip_if: a != 0,
-                left: rc(1, b),
-                right: rc(2, c),
-            },
-            0x40..=0x43 => Operation::Add {
-                dest: RegisterIndex(a),
-                left: rc(1, b),
-                right: rc(2, c),
-            },
-            0x44..=0x47 => Operation::Sub {
-                dest: RegisterIndex(a),
-                left: rc(1, b),
-                right: rc(2, c),
-            },
-            0x48..=0x4b => Operation::Mul {
-                dest: RegisterIndex(a),
-                left: rc(1, b),
-                right: rc(2, c),
-            },
-            0x4c..=0x4f => Operation::Div {
-                dest: RegisterIndex(a),
-                left: rc(1, b),
-                right: rc(2, c),
-            },
-            0x50..=0x53 => Operation::IDiv {
-                dest: RegisterIndex(a),
-                left: rc(1, b),
-                right: rc(2, c),
-            },
-            0x54..=0x57 => Operation::Mod {
-                dest: RegisterIndex(a),
-                left: rc(1, b),
-                right: rc(2, c),
-            },
-            0x58..=0x5b => Operation::Pow {
-                dest: RegisterIndex(a),
-                left: rc(1, b),
-                right: rc(2, c),
-            },
-            0x5c..=0x5f => Operation::BitAnd {
-                dest: RegisterIndex(a),
-                left: rc(1, b),
-                right: rc(2, c),
-            },
-            0x60..=0x63 => Operation::BitOr {
-                dest: RegisterIndex(a),
-                left: rc(1, b),
-                right: rc(2, c),
-            },
-            0x64..=0x67 => Operation::BitXor {
-                dest: RegisterIndex(a),
-                left: rc(1, b),
-                right: rc(2, c),
-            },
-            0x68..=0x6b => Operation::ShiftLeft {
-                dest: RegisterIndex(a),
-                left: rc(1, b),
-                right: rc(2, c),
-            },
-            0x6c..=0x6f => Operation::ShiftRight {
-                dest: RegisterIndex(a),
-                left: rc(1, b),
-                right: rc(2, c),
-            },
+        Some(match self.tag() {
+            tag!(Move) => operation!(Move, self),
+            tag!(MarkClose) => operation!(MarkClose, self),
+            tag!(LoadConstant) => operation!(LoadConstant, self),
+            tag!(LoadBool) => operation!(LoadBool, self),
+            tag!(LoadNil) => operation!(LoadNil, self),
+            tag!(NewTable) => operation!(NewTable, self),
+            tag!(SetList) => operation!(SetList, self),
+            tag!(Call) => operation!(Call, self),
+            tag!(TailCall) => operation!(TailCall, self),
+            tag!(Return) => operation!(Return, self),
+            tag!(VarArgs) => operation!(VarArgs, self),
+            tag!(Jump) => operation!(Jump, self),
+            tag!(Test) => operation!(Test, self),
+            tag!(TestSet) => operation!(TestSet, self),
+            tag!(Closure) => operation!(Closure, self),
+            tag!(NumericForPrep) => operation!(NumericForPrep, self),
+            tag!(NumericForLoop) => operation!(NumericForLoop, self),
+            tag!(GenericForCall) => operation!(GenericForCall, self),
+            tag!(GenericForLoop) => operation!(GenericForLoop, self),
+            tag!(Concat) => operation!(Concat, self),
+            tag!(GetUpValue) => operation!(GetUpValue, self),
+            tag!(SetUpValue) => operation!(SetUpValue, self),
+            tag!(Length) => operation!(Length, self),
+            tag!(Not) => operation!(Not, self),
+            tag!(Minus) => operation!(Minus, self),
+            tag!(BitNot) => operation!(BitNot, self),
+            tag!(GetTable) => operation!(GetTable, self),
+            tag!(GetUpTable) => operation!(GetUpTable, self),
+            tag!(Method) => operation!(Method, self),
+            tag!(SetTable) => operation!(SetTable, self),
+            tag!(SetUpTable) => operation!(SetUpTable, self),
+            tag!(Eq) => operation!(Eq, self),
+            tag!(Less) => operation!(Less, self),
+            tag!(LessEq) => operation!(LessEq, self),
+            tag!(Add) => operation!(Add, self),
+            tag!(Sub) => operation!(Sub, self),
+            tag!(Mul) => operation!(Mul, self),
+            tag!(Div) => operation!(Div, self),
+            tag!(IDiv) => operation!(IDiv, self),
+            tag!(Mod) => operation!(Mod, self),
+            tag!(Pow) => operation!(Pow, self),
+            tag!(BitAnd) => operation!(BitAnd, self),
+            tag!(BitOr) => operation!(BitOr, self),
+            tag!(BitXor) => operation!(BitXor, self),
+            tag!(ShiftLeft) => operation!(ShiftLeft, self),
+            tag!(ShiftRight) => operation!(ShiftRight, self),
             _ => return None,
         })
+    }
+
+    #[inline(always)]
+    pub(crate) fn tag(self) -> u8 {
+        self.0 as u8
+    }
+
+    #[inline(always)]
+    pub(crate) fn operands(self) -> Operands {
+        let [_, a, b, c] = self.0.to_le_bytes();
+        Operands { a, b, c }
+    }
+
+    /// The last two operands as a single one.
+    #[inline(always)]
+    pub(crate) fn wide_operand(self) -> u16 {
+        (self.0 >> 16) as u16
+    }
+
+    #[inline(always)]
+    pub(crate) fn rc(self, operand: u8, index: u8) -> RCIndex {
+        if self.0 & (1 << (operand - 1)) != 0 {
+            RCIndex::Constant(ConstantIndex8(index))
+        } else {
+            RCIndex::Register(RegisterIndex(index))
+        }
     }
 }

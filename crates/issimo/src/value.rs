@@ -3,8 +3,8 @@ use core::fmt;
 use issimo_gc::{Collect, Finalization, Gc};
 
 use crate::{
-    num::display_number, Callback, Closure, Constant, Function, Integer, Number, String, Table,
-    Thread, UserData,
+    num::{display_number, IntegerDigits},
+    Callback, Closure, Constant, Function, Integer, Number, String, Table, Thread, UserData,
 };
 
 /// The single data type for all Lua variables.
@@ -200,7 +200,7 @@ impl<'gc> Value<'gc> {
     /// returned string will always be the same as what [`Value::display`] would display.
     pub fn into_string(self, ctx: crate::Context<'gc>) -> Option<String<'gc>> {
         match self {
-            Value::Integer(i) => Some(intern_display(ctx, i)),
+            Value::Integer(i) => Some(ctx.intern(IntegerDigits::new(i).as_bytes())),
             Value::Number(n) => Some(intern_display(ctx, display_number(n))),
             Value::String(s) => Some(s),
             _ => None,

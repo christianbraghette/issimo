@@ -14,7 +14,7 @@ use crate::{
     types::{
         FunctionRef, LocalVariable, OpCodeLine, RegisterIndex, UpValueDescriptor, UpValueIndex,
     },
-    Constant, Context, String, Table, Value,
+    Context, String, Table, Value,
 };
 #[cfg(feature = "compiler")]
 use crate::{
@@ -125,7 +125,7 @@ pub struct FunctionPrototype<'gc> {
     pub fixed_params: u8,
     pub has_varargs: bool,
     pub stack_size: u16,
-    pub constants: GcVec<'gc, Constant<String<'gc>>>,
+    pub constants: GcVec<'gc, Value<'gc>>,
     pub opcodes: ProtoSlice<'gc, OpCode>,
     pub opcode_line_numbers: ProtoSlice<'gc, OpCodeLine>,
     pub upvalues: GcVec<'gc, UpValueDescriptor>,
@@ -170,7 +170,7 @@ impl<'gc> FunctionPrototype<'gc> {
                 mc,
                 cf.constants
                     .iter()
-                    .map(|c| c.as_string_ref().map_string(map_string)),
+                    .map(|c| c.as_string_ref().map_string(map_string).into()),
             );
             let prototypes = GcVec::from_iter(
                 mc,

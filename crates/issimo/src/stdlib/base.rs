@@ -4,6 +4,7 @@ use issimo_gc::Collect;
 
 use crate::{
     error::ErrorMessage,
+    lua::Iterators,
     meta_ops::{self, MetaResult},
     table::NextValue,
     thread::string_error,
@@ -429,6 +430,11 @@ pub fn load_base<'gc>(ctx: Context<'gc>) {
                 }
             }
         })
+    });
+
+    ctx.set_iterators(Iterators {
+        next: Some(next),
+        ipairs: Some(inext),
     });
 
     ctx.set_global(

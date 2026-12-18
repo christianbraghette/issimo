@@ -145,6 +145,40 @@ libm_functions! {
     atan2(a, b) = atan2f;
 }
 
+/// The decimal digits of an integer. This is a lot faster than `fmt::Display`.
+pub(crate) struct IntegerDigits {
+    buffer: [u8; 11],
+    start: u8,
+}
+
+impl IntegerDigits {
+    pub fn new(i: Integer) -> Self {
+        let mut buffer = [0; 11];
+        let mut start = buffer.len();
+        let mut rest = i.unsigned_abs();
+        loop {
+            start -= 1;
+            buffer[start] = b'0' + (rest % 10) as u8;
+            rest /= 10;
+            if rest == 0 {
+                break;
+            }
+        }
+        if i < 0 {
+            start -= 1;
+            buffer[start] = b'-';
+        }
+        Self {
+            buffer,
+            start: start as u8,
+        }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buffer[self.start as usize..]
+    }
+}
+
 /// Displays a float like PUC-Rio Lua does, which is `%.7g` with a `.0` if it would look like an integer.
 pub fn display_number(n: Number) -> impl fmt::Display {
     struct DisplayNumber(Number);
@@ -398,6 +432,15 @@ mod tests {
             (Number::NAN.copysign(1.0), "nan"),
         ] {
             assert_eq!(display_number(n).to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn integer_digits() {
+        use std::string::ToString;
+
+        for i in [0, 1, -1, 9, 10, 99, -100, Integer::MAX, Integer::MIN] {
+            assert_eq!(IntegerDigits::new(i).as_bytes(), i.to_string().as_bytes());
         }
     }
 
