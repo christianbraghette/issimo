@@ -1,6 +1,6 @@
 [package]
-name = "piccolo-luac"
-description = "Compiles Lua scripts to bytecode for `piccolo`, runs on a computer"
+name = "issimo-luac"
+description = "Compiles Lua scripts to bytecode for `issimo`, runs on a computer"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -10,4 +10,4 @@ publish = false
 
 [dependencies]
 critical-section = { workspace = true, features = ["std"] }
-piccolo = { path = "..", features = ["compiler"] }
+issimo = { path = "..", features = ["compiler"] }

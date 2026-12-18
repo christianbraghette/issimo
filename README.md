@@ -1,373 +1,250 @@
-[![crates.io](https://img.shields.io/crates/v/piccolo)](https://crates.io/crates/piccolo)
-[![docs.rs](https://docs.rs/piccolo/badge.svg)](https://docs.rs/piccolo)
-[![Build Status](https://img.shields.io/circleci/project/github/kyren/piccolo.svg)](https://circleci.com/gh/kyren/piccolo)
-[![Chat](https://img.shields.io/discord/865004050357682246)](https://discord.gg/CSJCVTvgNB)
+# issimo
 
-## piccolo - An experimental stackless Lua VM implemented in pure Rust
+A Lua VM for microcontrollers, written in Rust. It is made for the ESP32, and works on other 32-bit
+systems with little memory.
 
-**(After *four* years, now UN-paused!)**
+  * **No operating system required.** It is `no_std` and only needs a global allocator.
+  * **Scripts run directly from flash.** They can be compiled on a computer, the firmware then contains no
+    compiler and keeps opcodes and strings out of RAM.
+  * **Compacting garbage collector.** Memory does not become fragmented, and collection is split into small
+    steps.
+  * **Scripts can't take down the firmware.** Running out of memory is a Lua error that scripts can catch,
+    nested calls don't use the native stack, and bytecode is verified.
+  * **Can be paused at any time.** An interrupt handler can stop a running script, which later continues from
+    the same instruction. It also works as a task of any async executor, for example embassy.
 
-Project Goals, in roughly descending priority:
-  * Be an arguably working, useful Lua interpreter.
-  * Be an easy way to *confidently* sandbox untrusted Lua scripts.
-  * Be resilient against DoS from untrusted scripts (scripts should not be able
-    to cause the interpreter to panic or use an unbounded amount of memory and
-    should be guaranteed to return control to the caller in some bounded amount
-    of time).
-  * Be an easy way to bind Rust APIs to Lua safely, with a bindings system that is
-    resilient against weirdness and edge cases, and with user types that can
-    safely participate in runtime garbage collection.
-  * Be pragmatically compatible with some version(s) of PUC-Rio Lua.
-  * Don't be obnoxiously slow (for example, avoid abstractions that would make
-    the interpreter fundamentally slower than PUC-Rio Lua).
+issimo started as a fork of [piccolo](https://github.com/kyren/piccolo) by kyren, and still uses its design
+for the VM and for the Rust API. It is not compatible with it.
 
-You read more about the design of `piccolo` (and try it out a live REPL!) in
-[this blog post](https://kyju.org/blog/piccolo-a-stackless-lua-interpreter/).
+## Status
 
-## 32-bit, embedded version
+This is experimental, and the API is going to change. The language itself is mostly complete, but large parts
+of the standard library are missing, like `string.format` and pattern matching. [COMPATIBILITY.md](COMPATIBILITY.md)
+lists everything that is available.
 
-This version is made for microcontrollers (mainly the ESP32) and other systems with little memory:
+The test suite runs on a computer. Firmware for the ESP32 builds, but issimo **has not been tested on real
+hardware yet**.
 
-  * It is `no_std`, and only requires `alloc`. There is nothing that depends on an operating system.
-  * Integers are `i32` and floats are `f32`, like PUC-Rio Lua built with `LUA_32BITS`. On 32-bit
-    systems a `Value` is 8 bytes. Rust integers that don't fit are converted to a float, and floats
-    only represent integers exactly up to 2^24.
-  * The garbage collector ([`gc-arena`](gc-arena), modified) is *compacting*. `Gc` pointers point
-    to a small handle that never moves, so objects can be moved during the normal incremental sweep.
-    Empty chunks of memory are given back to the global allocator.
-  * Tables, strings, closures, and bytecode are all stored in the compacting heap.
+## Getting started
 
-### Running precompiled scripts from flash memory
-
-Scripts can be compiled on a computer, so that the firmware does not need the compiler. This saves about
-75KB of flash memory, and all of the RAM and stack space that is required for compiling. Opcodes, line
-numbers, and strings are used directly from flash, only constants and function headers are copied to RAM.
-
-In `Cargo.toml` of the firmware:
+This runs a script that is compiled together with the firmware. In `Cargo.toml`:
 
 ```toml
 [dependencies]
-piccolo = { path = "..", default-features = false }
+issimo = { path = "../issimo", default-features = false }
 
 [build-dependencies]
-piccolo-luac = { path = "../luac" }
+issimo-luac = { path = "../issimo/luac" }
 ```
 
 In `build.rs`:
 
 ```rust,ignore
 fn main() {
-    piccolo_luac::build("src/main.lua");
+    issimo_luac::build("src/main.lua");
 }
 ```
 
 In the firmware:
 
 ```rust,ignore
-static MAIN: &[u8] = piccolo::include_bytecode!(concat!(env!("OUT_DIR"), "/main.luac"));
+use issimo::{Callback, CallbackReturn, Executor, ExternError, Lua};
 
-let closure = lua.load_bytecode(MAIN)?;
+static MAIN: &[u8] = issimo::include_bytecode!(concat!(env!("OUT_DIR"), "/main.luac"));
+
+fn run() -> Result<(), ExternError> {
+    let mut lua = Lua::core();
+    lua.set_memory_limit(Some(64 * 1024));
+    lua.load_print(|bytes| uart_write(bytes));
+
+    // Make a Rust function available to the script.
+    lua.enter(|ctx| {
+        let set_led = Callback::from_fn(&ctx, |ctx, _, mut stack| {
+            let on: bool = stack.consume(ctx)?;
+            led_write(on);
+            Ok(CallbackReturn::Return)
+        });
+        ctx.set_global("set_led", set_led);
+    });
+
+    let closure = lua.load_bytecode(MAIN)?;
+    let executor =
+        lua.enter(|ctx| ctx.stash(Executor::start(ctx, ctx.fetch(&closure).into(), ())));
+    lua.execute::<()>(&executor)
+}
 ```
 
-Scripts can also be compiled with the command line tool, `cargo run -p piccolo-luac -- main.lua`, and then
-be written to a separate partition. `Lua::load_bytecode` accepts any `&'static [u8]` aligned to 4 bytes.
+The firmware has to provide:
 
-Bytecode is verified every time it is loaded. Corrupted, incomplete, or malicious files are an error, and
-can't cause a panic. It has to be compiled again when the version of the format changes.
+  * A global allocator.
+  * An implementation of [`critical-section`](https://crates.io/crates/critical-section), usually a feature
+    of the HAL.
+  * On chips without atomic compare and swap, like the ESP32-C3, one of the features `critical-section` or
+    `unsafe-assume-single-core` of `portable-atomic`.
 
-If nothing can change the bytecode after it has been installed, it is enough to verify it once. Call
-`Bytecode::verify` after writing it to flash, and then always use `Lua::load_verified_bytecode`.
+## Loading scripts
 
-### Things to know when using it on a microcontroller
+| Method                       | Input                     | Use it for                                             |
+| ---------------------------- | ------------------------- | ------------------------------------------------------ |
+| `Lua::load_bytecode`         | Bytecode, verified        | Scripts in the firmware, or from anywhere else         |
+| `Lua::load_verified_bytecode`| Bytecode, not checked     | Scripts that have been verified when installing them   |
+| `Lua::load`                  | Source code               | Compiling on the device, needs the `compiler` feature  |
 
-  * When there is not enough memory, the current operation is repeated after a full garbage collection.
-    If that does not help it raises the error `"not enough memory"`, which can be caught by `pcall`.
-    Use `Lua::set_memory_limit` to do this before taking all of the memory from the rest of the
-    firmware, and leave at least 8KB available beyond the limit.
-  * Rust code can still run out of memory, if it uses methods that can't return an error. Callbacks
-    should use `Context::try_build_string`, `Stack::try_reserve`, and `Table::set` for large amounts
-    of data, and can return `CallbackReturn::Retry` to be called again after collecting garbage.
-  * Compiling on the device needs a lot of memory for a short time: 168 bytes per token of source code have to be
-    available. Load large scripts first, with `Lua::load`, and in separate parts.
-  * Compiling also uses the native stack, on an ESP32 about 4KB and up to 720 bytes for each level of
-    nesting in the source code. `Lua::set_max_nesting` sets the maximum, scripts beyond it fail to load
-    with an error. The default is 64 levels, which needs at most 50KB. Every block, statement,
-    expression, and list of arguments is a level, and so is every operator in a chain like `a + b + c`.
-    Running scripts does not use more of the native stack for nested calls.
-  * `Lua::execute_async` runs a script as part of any async executor, and an `Interrupt` in a `static` can
-    pause and resume it from other tasks or interrupt handlers. The firmware has to provide an
-    implementation of `critical-section`, which is usually done by the HAL.
-  * Objects larger than 1KB, thread stacks, and the handles (8 bytes per object) are not compacted.
-  * `Lua::set_gc_pacing` can be used to trade CPU time for a lower memory usage.
-  * `print` has to be provided with `Lua::load_print`, and `math.random` always has the same initial
-    seed. Call `math.randomseed` with a value from a hardware RNG.
-  * String hashes are not randomized, so untrusted scripts can create tables with many collisions.
-  * Chips without atomic compare and swap (like the ESP32-C3) use `portable-atomic`, so the firmware
-    must enable one of its `critical-section` or `unsafe-assume-single-core` features.
+The `compiler` feature is enabled by default. Without it, the ESP32 test firmware was about 75KB smaller
+(around 280KB instead of 360KB).
 
-## API Instability
+### Bytecode
 
-Expect *frequent* pre-1.0 API breakage, this crate is still very experimental.
-All API incompatible changes will be accompanied by minor version bumps, but
-these will be very common.
+Opcodes, line numbers, and strings are used in place. Only constants and function headers are copied to RAM.
+For a script with 60 functions, this reduced the RAM in use after loading from 34KB to 21KB, and the maximum
+while loading from 859KB to 22KB.
 
-## Safety
+Bytecode can be any `&'static [u8]` that is aligned to 4 bytes, so it can also be in a separate flash
+partition that is mapped into memory. It must not change while the program is running. Files are created with
+the command line tool:
 
-The goal with `piccolo` is to have the majority of it written in safe Rust.
-Currently, there are a few sources of unsafety, but crucially these sources
-of unsafety are *isolated*. `piccolo` will avoid at all costs relying on
-abstractions which *leak* unsafety, it should always be possible to interact
-with even low level details of `piccolo` without using `unsafe`.
-
-The current primary sources of unsafety:
-  * The garbage collector, and strings with their contents stored inline.
-  * Userdata requires unsafety to allow for downcasting non-'static userdata
-    with a safe interface.
-  * The implementation of async `Sequence`s require unsafety to "tunnel" the
-    normal `Sequence` method parameters into the future (this is completely
-    hidden from the user behind a safe interface).
-  * Unsafe code is required to avoid fat pointers in several Lua types, to keep
-    `Value` as small as possible and allow potential future smaller `Value`
-    representations.
-
-*(`piccolo` makes no attempt yet to guard against side channel attacks like
-spectre, so even if the VM is memory safe, running untrusted scripts may carry
-additional risk. With no JIT or callback API to accurately measure time, this
-might be practically impossible anwyay.)*
-
-## A unique system for Rust <-> GC interaction
-
-*The garbage collector system for `piccolo` is now in its [own repo](
-https://github.com/kyren/gc-arena), and also on crates.io. See the README in the
-linked repo for more detail about the GC design.*
-
-`piccolo` has a real, cycle detecting, incremental garbage collector with
-zero-cost `Gc` pointers (they are machine pointer sized and implement `Copy`)
-that are usable from safe Rust. It achieves this by combining two things:
-
-1) An unsafe `Collect` trait which allows tracing through garbage collected
-   types that, despite being unsafe, can be implemented safely using procedural
-   macros.
-2) Branding `Gc` pointers by unique, invariant "generative" lifetimes to ensure
-   that such pointers are isolated to a single root object, and to guarantee
-   that, outside an active call to `mutate`, all such pointers are either
-   reachable from the root object or are safe to collect.
-   
-## Stackless VM
-
-The `mutate` based GC API means that long running calls to `mutate` can be
-problematic. No garbage collection can take place during a call to `mutate`, so
-we have to make sure to regularly return from the `mutate` call to allow garbage
-collection to take place.
-
-The VM in `piccolo` is thus written in what is sometimes called "stackless"
-or "trampoline" style. It does not rely on the rust stack for Lua -> Rust and
-Rust -> Lua nesting, instead callbacks can either have some kind of immediate
-result (return values, yield values from a coroutine, resume a thread, error),
-or they can produce a `Sequence`. A `Sequence` is a bit like a `Future` in
-that it is a multi-step operation that the parent `Executor` will drive to
-completion. `Executor` will repeatedly call `Sequence::poll` until the sequence
-is complete, and the `Sequence` can yield values and call arbitrary Lua
-functions while it is being polled.
-
-As an example, it is of course possible for Lua to call a Rust callback, which
-then in turn creates a new Lua coroutine and runs it. In order to do so, a
-callback would take a Lua function as a parameter, then create a new coroutine
-`Thread` from it and return `SequencePoll:Resume` to run it. The outer main
-`Executor` will run the created `Thread`, and when it is finished it will
-"return" via `Sequence::poll` (or `Sequence::error`). This is exactly how the
-`coroutine.resume` Lua stdlib function is implemented.
-
-As another example, `pcall` is easy to implement here, a callback can call the
-provided function with a `Sequence` underneath it, and the sequence can catch
-the error and return the error status.
-
-Yet another example, imagine Rust code calling a Lua coroutine thread which
-calls a Rust `Sequence` which calls yet more Lua code which then yields. Our
-stack will look something like this:
-
-```
-[Rust] -> [Lua Coroutine] -> [Rust Sequence] -> [Lua code that yields]
+```sh
+cargo run -p issimo-luac -- main.lua          # writes main.luac
+cargo run -p issimo-luac -- -s main.lua       # without line numbers, smaller
+cargo run -p issimo-luac -- --check main.luac # only verify a file
 ```
 
-This is no problem with this VM style, the inner Rust callback is paused as a
-`Sequence`, and the inner yield will return the value all the way to the top
-level Rust code. When the coroutine thread is resumed and eventually returns,
-the Rust `Sequence` will be resumed.
+Corrupted, incomplete, or malicious bytecode is rejected with an error. Scripts have to be compiled again when
+the version of the format changes (`bytecode::VERSION`), other versions are also an error.
 
-With any number of nested Lua threads and `Sequence`s, control will always
-continuously return outside the GC arena and to the outer Rust code driving
-everything. This is the "trampoline" here, when using this interpreter,
-somewhere there is a loop that is continuously calling `Arena::mutate` and
-`Executor::step`, and it can stop or pause or change tasks at any time, not
-requiring unwinding the Rust stack.
+To verify a script only once, when it is installed:
 
-This "stackless" style has many benefits, it allows for concurrency patterns
-that are difficult in some other VMs (like tasklets), and makes the VM much more
-resilient against untrusted script DoS.
+```rust,ignore
+// After writing the script to flash.
+Bytecode::verify(script)?;
 
-## Async `Sequence`s
+// On every start.
+let closure = lua.load_verified_bytecode(script)?;
+```
 
-The downside of the "stackless" style is that writing things as a `Sequence`
-implementation is much more difficult than writing in normal, straight control
-flow. This is identical to the problem Rust had before proper `async` support,
-where it required implementing `Future` manually or using difficult to use
-combinators. Ideally, if we could somehow implement `Collect` for the generated
-state machine for a rust `async` block, then we could use rust `async` (or more
-directly, unstable Rust coroutines) to implement our `Sequence` state machines.
+Only do this if nothing else can change the script. Bytecode that has been changed afterwards can cause a panic
+or an endless loop, but no memory unsafety.
 
-Unfortunately, implementing a trait like this for a Rust async (coroutine) state
-machine is not currently possible. HOWEVER, `piccolo` is currently still able to
-provide a safe way to implement `Sequence` using async blocks by using a clever
-trick: a shadow stack.
+### Compiling on the device
 
-The `async_sequence` function can create a `Sequence` impl from an `async`
-block, and the generated `Future` tells the outer sequence what actions to
-take on its behalf. Since the Rust future cannot (safely) hold GC pointers
-(since it cannot possibly implement `Collect` in today's Rust), we instead
-allow it to hold proxy "stashed" values, and these "stashed" values point to
-a "shadow stack" held inside the outer sequence which allows them to be traced
-and collected properly! We provide a `Locals` object inside async sequences
-and this is the future's "shadow stack"; it can be used to stash / fetch any
-GC value and any values stashed using this object are treated as owned by the
-outer `Sequence`. In this way, we end up with a Rust future that can store GC
-values safely, both in the sense of being sound and not leading to dangling
-`Gc` pointers, but also in a way that cannot possibly lead to things like
-uncollectable cycles. It is slightly more inconvenient than if Rust async blocks
-could implement `Collect` directly (it requires entering and exiting the GC
-context manually and stashing / unstashing GC values), but it is MUCH easier
-than manually implementing a custom `Sequence` state machine!
+  * This needs a lot of memory for a short time, 168 bytes for every token of source code. Load large scripts
+    first, and split them into separate parts.
+  * It uses the native stack. On an ESP32 this is about 4KB, and up to 720 bytes for each level of nesting.
+  * `Lua::set_max_nesting` limits the nesting, scripts beyond it fail to load with an error. The default is 64
+    levels, which need at most 50KB. Every block, statement, expression, and list of arguments is a level, and
+    so is every operator in a chain like `a + b + c`.
 
-Using this, it is easy to write very complex Rust callbacks that can themselves
-call into Lua or resume threads or yield values back to Lua (or simply return
-control to the outermost Rust code), while also maintaining complex internal
-state. In addition, these running callbacks are themselves *proper* garbage
-collected values, and all of the GC values they hold will be collected if they
-are (for example) forgotten as part of a suspended Lua coroutine. Without async
-sequences, this would require writing complex state machines by hand, so this is
-*critical* for very complex uses of `piccolo`.
+## Running and pausing scripts
 
-## Executor "fuel" and VM memory tracking
+`Lua::execute` blocks until the script has finished. `Lua::execute_async` shares the CPU with other tasks, and
+can be paused with an `Interrupt`:
 
-The stackless VM style "periodically" returns control to the outer Rust code
-driving everything, and how often this happens can be controlled using the
-"fuel" system.
+```rust,ignore
+static LUA_INTERRUPT: Interrupt = Interrupt::new();
 
-Lua and Lua driven callback code *always* happens within some call to
-`Executor::step`. This method takes a `fuel` parameter which controls how long
-the VM should run before pausing, with fuel measured (roughly) in units of VM
-instructions.
+async fn run_script(lua: &mut Lua, executor: &StashedExecutor) -> Result<(), ExternError> {
+    lua.execute_async(executor, &LUA_INTERRUPT).await
+}
 
-Different amounts of fuel provided to `Executor::step` bound the amount of Lua
-execution that can occur, bounding both the CPU time used and also the amount of
-memory allocation that can occur within a single `Executor::step` call (assuming
-certain rules are followed w.r.t. provided callbacks).
+// From any interrupt handler or other task:
+LUA_INTERRUPT.pause();
+LUA_INTERRUPT.resume();
+```
 
-The VM also now accurately tracks all memory allocated within its inner
-`gc-arena::Arena` using `gc-arena` memory tracking features. This can extend
-to userdata and userdata APIs, and assuming the correct rules are followed in
-exposed userdata and callbacks, allows for accurate memory reporting and memory
-limits.
+  * The script stops at most 64 VM instructions after `pause`. A Rust callback that is running has to return
+    first.
+  * While it is paused, it does not use any CPU time.
+  * Other tasks can also run after every 1024 units of fuel, which is roughly the number of VM instructions.
+  * If the future is dropped the script keeps its state. Call `execute_async` again with the same executor to
+    continue.
 
-*Assuming* that both of these mechanisms work correctly, and *assuming* that all
-callback / userdata APIs also follow the same rules, this allows for completely
-sandboxing untrusted scripts not only in memory safety and API access but also
-in CPU and RAM usage. These are big assumptions though, and `piccolo` is still
-very much WIP, so ensuring this is done correctly is an ongoing effort.
+For full control, call `Executor::step` inside of `Lua::enter` with your own `Fuel`. It returns when the script
+has finished or the fuel is used up. `Fuel::with_interrupt` also works here.
 
-## What currently works
+## Memory
 
-* An actual cycle detecting, incremental GC similar to the incremental collector
-  in PUC-Rio Lua 5.3 / 5.4
-* Lua source code is compiled to a VM bytecode similar to PUC-Rio Lua's, and
-  there are a complete set of VM instructions implemented
-* Almost all of the core Lua language works. Some tricky Lua features that
-  currently actually work:
-  * Real closures with proper upvalue handling
-  * Proper tail calls
-  * Variable arguments and returns and generally proper vararg (`...`) handling
-  * Coroutines, including yielding that is transparent to Rust callbacks
-  * Gotos with label handling that matches Lua 5.3 / 5.4
-  * Proper _ENV handling
-  * Metatables and metamethods, including fully recursive metamethods that
-    trigger other metamethods (Not every metamethod is implemented yet,
-    particularly `__gc` finalizers).
-* A robust Rust callback system with sequencing callbacks that don't block
-  the interpreter and allow calling into and returning from Lua without using
-  the Rust stack, and a way to integrate Rust async so that implementing these
-  callbacks is not wildly painful.
-* Garbage collected "userdata" with safe downcasting.
-* Some of the stdlib (almost all of the core, fundamental parts of the stdlib
-  are implemented, e.g. things like the `coroutine` library, `pcall`, `error`,
-  most everything that exposes some fundamental runtime feature is implemented).
+  * `Lua::set_memory_limit` sets the maximum amount of memory. Leave at least 8KB available to the allocator
+    beyond the limit, because small allocations are not limited.
+  * If there is not enough memory, the operation is repeated after a full garbage collection. If that does not
+    help, it raises the error `"not enough memory"`, which `pcall` can catch. The same happens without a limit
+    if the global allocator fails.
+  * `Lua::memory_usage` is the memory taken from the global allocator, and `Lua::total_memory` only what is in
+    use by Lua.
+  * `Lua::set_gc_pacing` trades CPU time for lower memory usage.
 
-## What currently doesn't work
+**Callbacks** can still run out of memory if they use methods that can't return an error. For large amounts of
+data use `Context::try_build_string`, `Stack::try_reserve`, and `Table::set`. A callback can return
+`CallbackReturn::Retry` to be called again after collecting garbage.
 
-* A large amount of the stdlib is not implemented yet. Most "peripheral" parts
-  of the stdlib are this way, the `io`, `file`, `os`, `package`, `string`,
-  `table`, and `utf8` libs are either missing or very sparsely implemented.
-* There is no support yet for finalization. `gc-arena` supports finalization in
-  such a way now that it should be possible to implement `__gc` metamethods with
-  resurrection and tables with weak keys / values and ephemeron tables fully,
-  but it has not been done yet. Currently, the `__gc` metamethod has no effect.
-* The compiled VM bytecode is in several ways worse than what PUC-Rio Lua will
-  generate and the VM sorely needs optimization (very little effort has gone
-  here so far).
-* Error messages that don't make you want to cry
-* Stack traces
-* Debugger
-* Aggressive optimization and *real* effort towards matching or beating (or
-  even just being within a respectable distance of) PUC-Rio Lua's performance
-  generally.
-* Probably much more I've forgotten about
+## Differences from other Lua implementations
 
-## What will probably never be implemented
+  * Integers are `i32` and floats are `f32`, like PUC-Rio Lua built with `LUA_32BITS`. Floats only represent
+    integers exactly up to 2^24.
+  * Rust integers that don't fit into an `i32` become a float.
+  * `print` does not exist until `Lua::load_print` has been called.
+  * `math.random` always starts with the same seed. Call `math.randomseed` with a value from a hardware RNG.
 
-This is not an exhaustive list, but these are some things which I currently
-consider *almost definite* non-goals.
+See [COMPATIBILITY.md](COMPATIBILITY.md) for the rest.
 
-* An API compatible with the PUC-Rio Lua C API. It would be amazingly difficult
-  to implement and would be very slow, and some of it would be basically
-  impossible (longjmp error handling and adjacent behavior).
-* Perfect compatibility with certain classes of behavior in PUC-Rio Lua:
-  * PUC-Rio Lua behaves differently on systems depending on the OS, environment,
-    compilation settings, system locale, etc. (In certain versions of PUC-Rio Lua,
-    even the behavior of the *lexer* changes depending on the system locale!)
-    `piccolo` is more or less aiming to emulate PUC-Rio Lua behavior with the
-    "C" locale set, built with `LUA_32BITS`.
-  * The specific format of error messages.
-  * The specific iteration order of tables, and the specific behavior of the
-    length operator (the length operator currently functions correctly and will
-    always return a table "border", but for tables that are not sequences,
-    the choice of border that is returned may differ).
-* The `debug` library is unimplemented and much of it will probably never be
-  implemented due to fundamental VM differences.
-* Compatibility with PUC-Rio Lua bytecode
-* `os.setlocale` and other weirdness inherited from C
-* `package.loadlib` and all functionality which allows loading C libraries.
-* Perfectly matching all of the (sometimes quite exotic) garbage collector
-  corner case behavior in PUC-Rio Lua.
+## Untrusted scripts
 
-## Why is it called 'piccolo'?
+Scripts can't access anything that the firmware does not provide, and the memory limit and fuel bound the
+resources that they use. Some things to be aware of:
 
-It's a cute little "pico" Lua, get it?
+  * All of this also depends on your callbacks. They have to return in a short time, and handle large inputs.
+  * String hashes are not randomized, so a script can make its own table accesses slow with many collisions.
+  * `tostring` of a table or function contains an address in RAM.
+  * There is no protection from side channel attacks.
 
-It's not really all that "pico" anymore, but it's still a cute little instrument
-you can safely carry with you anywhere!
+Most of the code is safe Rust, and `unsafe` is never needed to use the API. The unsafe parts are mainly the
+garbage collector, strings, userdata, and the implementation of async sequences.
 
-## Wasn't this project called something else? Luster? Deimos?
+## How it works
 
-There was an embarassing naming kerfluffle where I somehow ended up with other
-people's project names *twice*. They're all the same project. I promise I'm done
-renaming it.
+**Garbage collector.** Every Lua value is stored in an arena, which can only be accessed inside of `Lua::enter`.
+Garbage is collected between those calls. The lifetime `'gc` makes sure at compile time that no pointer leaves
+the arena, use `Context::stash` and `Context::fetch` to keep values outside. `Gc` pointers point to a small handle that
+never moves, so objects can be moved together during the normal sweep, and empty 4KB chunks are given back to
+the allocator. Objects larger than 1KB, the stacks of Lua threads, and the handles (8 bytes per object) are not
+compacted. See [gc-arena](gc-arena) for details.
+
+**Stackless VM.** Calls between Lua and Rust are never nested on the native stack. A callback that has to call a
+Lua function returns a `Sequence` instead, which the `Executor` continues when the function has returned. It is
+similar to a `Future`. This is why a script can stop anywhere, even inside of `pcall` or a coroutine, and
+why deep recursion in Lua does not overflow the stack of the task.
+
+**Async sequences.** Writing a `Sequence` by hand means writing a state machine. `async_sequence` creates one from
+an `async` block, which can call Lua functions and resume coroutines. Garbage collected values can't be kept in
+the block itself, they are stored in the `Locals` of the sequence.
+
+[This article by kyren](https://kyju.org/blog/piccolo-a-stackless-lua-interpreter/) explains the original design in
+depth.
+
+## Development
+
+| Path                       | Content                                                        |
+| -------------------------- | -------------------------------------------------------------- |
+| [`src`](src)               | The VM, the standard library, and the compiler                 |
+| [`gc-arena`](gc-arena)     | The garbage collector, a modified copy of `gc-arena`           |
+| [`luac`](luac)             | `issimo-luac`, the compiler for computers                     |
+| [`tests/scripts`](tests/scripts) | Lua scripts that have to run without any error           |
+
+```sh
+cargo test --workspace
+cargo check --no-default-features
+```
+
+`table.sort` and `table.move` are written in Lua and included as bytecode. After changing them, or the bytecode
+format, they have to be compiled again. A test fails if they are outdated:
+
+```sh
+cargo run -p issimo-luac -- src/stdlib/table/sort.lua
+cargo run -p issimo-luac -- src/stdlib/table/move.lua
+```
 
 ## License
 
-`piccolo` is licensed under either of:
+issimo is licensed under the MIT license, see [LICENSE](LICENSE).
 
-* MIT license [LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT
-* Creative Commons CC0 1.0 Universal Public Domain Dedication
-  [LICENSE-CC0](LICENSE-CC0) or
-  https://creativecommons.org/publicdomain/zero/1.0/
-
-at your option.
+It is based on [piccolo](https://github.com/kyren/piccolo) and [gc-arena](https://github.com/kyren/gc-arena),
+created by kyren and their contributors.

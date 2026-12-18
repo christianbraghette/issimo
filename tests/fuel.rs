@@ -1,6 +1,6 @@
 #![cfg(feature = "compiler")]
 
-use piccolo::{Callback, CallbackReturn, Closure, Executor, ExecutorMode, ExternError, Fuel, Lua};
+use issimo::{Callback, CallbackReturn, Closure, Executor, ExecutorMode, ExternError, Fuel, Lua};
 
 #[test]
 fn test_interrupt() -> Result<(), ExternError> {

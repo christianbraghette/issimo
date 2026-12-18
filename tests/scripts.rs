@@ -5,7 +5,7 @@ use std::{
     io::{stdout, Write},
 };
 
-use piccolo::{Closure, Executor, ExternError, Lua};
+use issimo::{Closure, Executor, ExternError, Lua};
 
 fn run_lua_code(name: &str, code: &[u8]) -> Result<(), ExternError> {
     let mut lua = Lua::core();

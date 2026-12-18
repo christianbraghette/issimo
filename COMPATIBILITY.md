@@ -1,232 +1,99 @@
-- ⚫️️ = unimplemented
-- 🟡 = differing
-- 🔵 = implemented
-- ❗= will not implement
-- 🤷‍♀️ = low importance
+# Compatibility
 
-"Implemented" means "near 1:1 PUC-Lua behavior"[^0].
+This compares issimo with PUC-Rio Lua 5.4, built with `LUA_32BITS` and using the "C" locale.
 
-"Differing" means that there is an implementation, but it doesn't correspond to PUC-Lua behavior.
+Functions that are not available are `nil`, so scripts can test for them. The firmware can add its own functions
+with `Context::set_global`, or `Table::set_field` for an existing library like `string`.
 
-"Unimplemented" means there is no implementation (when used, `nil` is found) _or_
-that calling the implementation with the corresponding arguments will error where in PUC-Lua it does not.
+## Language
 
-"Will Not Implement" is for functions that will not be implemented due to a fundamental difference between piccolo and PUC-Lua.
+Available: closures, proper tail calls, varargs, coroutines, `goto`, integer division and bitwise operators,
+`_ENV`, and `<const>` variables.
 
-"Low Importance" is for things that, while technically implementable, will
-likely not be implemented due to differences between piccolo and PUC-Lua.
+Metamethods: `__index`, `__newindex`, `__call`, `__len`, `__eq`, `__lt`, `__le`, `__concat`, `__pairs`,
+`__tostring`, and all arithmetic and bitwise operators.
 
-**NOTE**: `(a[, b, c])` corresponds to the Lua docs' `(a[, b[, c]])` usage.
+Not available:
 
-## Base
+  * `<close>` variables and `__close`, which are a compile error.
+  * Finalizers (`__gc`) and weak tables (`__mode`), these fields have no effect.
+  * `__metatable` and `__name`, these fields have no effect.
+  * Methods of strings, like `s:len()`. Use `string.len(s)`.
 
-| Status | Function                                                       | Differences                                                                                                                            | Notes |
-| ------ | -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | ----- |
-| 🔵     | `assert(v[, message])`                                         |                                                                                                                                        |       |
-| 🔵     | `collectgarbage("count")`                                      |                                                                                                                                        |       |
-| ⚫️    | `collectgarbage("collect")`                                    |                                                                                                                                        |       |
-| ⚫️    | `collectgarbage("stop")`                                       |                                                                                                                                        |       |
-| ⚫️    | `collectgarbage("restart")`                                    |                                                                                                                                        |       |
-| ⚫️    | `collectgarbage("step"[, memkb])`                              |                                                                                                                                        |       |
-| ⚫️    | `collectgarbage("isrunning")`                                  |                                                                                                                                        |       |
-| 🤷‍♀️     | `collectgarbage("incremental"[, gcpause, stepmult, stepsize])` |                                                                                                                                        |       |
-| 🤷‍♀️     | `collectgarbage("generational"[, minormult, majormult])`       |                                                                                                                                        |       |
-| ⚫️    | `dofile([filename])`                                           |                                                                                                                                        |       |
-| 🟡     | `error(message)`                                               | Due to `level` not being implemented for, all calls here give the same result as PUC-Lua `error(message, 0)` (or any invalid `level`). |       |
-| ⚫️    | `error(message, level)`                                        |                                                                                                                                        |       |
-| ⚫️    | `_G` (value)                                                   |                                                                                                                                        |       |
-| 🔵     | `getmetatable(object)`                                         |                                                                                                                                        |       |
-| 🟡     | `ipairs(t)`                                                    | PUC-Lua returns `iter, table, 0`, where as piccolo returns `iter, table`.                                                              |       |
-| ⚫️    | `load(chunk[, chunkname, mode, env])`                          |                                                                                                                                        |       |
-| ⚫️    | `loadfile([filename, mode, env])`                              |                                                                                                                                        |       |
-| 🔵     | `next(table [, index])`                                        |                                                                                                                                        |       |
-| 🔵     | `pairs(t)`                                                     | By default, PUC-Lua return `iter, table, nil` where as piccolo returns `iter, table`.                                                  |       |
-| 🔵     | `pcall(f, args...)`                                            |                                                                                                                                        |       |
-| 🔵     | `print(args...)`                                               |                                                                                                                                        |       |
-| ⚫️    | `rawequal(v1, v2)`                                             |                                                                                                                                        |       |
-| 🔵     | `rawget(table, index)`                                         |                                                                                                                                        |       |
-| 🔵    | `rawlen(v)`                                                    |                                                                                                                                        |       |
-| 🔵     | `rawset(table, index, value)`                                  |                                                                                                                                        |       |
-| 🔵     | `select(index, args...)`                                       |                                                                                                                                        |       |
-| 🔵     | `setmetatable(table, metatable)`                               |                                                                                                                                        |       |
-| 🔵    | `tonumber(e[, base])`                                          |                                                                                                                                        |       |
-| 🟡     | `tostring(v)`                                                  | piccolo does not use the metatable field `__name` by default, while PUC-Lua does.                                                      |       |
-| 🔵     | `type(v)`                                                      |                                                                                                                                        |       |
-| 🔵    | `_VERSION` (value)                                             |                                                                                                                                        |       |
-| ⚫️    | `warn(msg, args...)`                                           |                                                                                                                                        |       |
-| ⚫️    | `xpcall(f, msgh, args...)`                                     |                                                                                                                                        |       |
+Different:
 
-[^0]: Hedging b/c I don't know PUC-Lua like my reverse palm, and there might be differing behaviors if you poke both implementations to death, but that's not what this document is for.
+  * **Numbers:** integers have 32 bits, and floats are single precision. `2147483648` is a float.
+  * **Float output:** floats without a fractional part are printed without `.0`, so `print(3.0)` writes `3`. Use
+    `math.type` to tell them apart. Large floats are never printed with an exponent.
+  * **Error messages:** the text is different, and does not contain the position in the source code. There are
+    no stack traces.
+  * **Tables:** the order of iteration is different. `#t` is always a valid border, but if the table has holes it
+    may be another one than in PUC-Rio Lua.
+  * **Bytecode:** it has its own format, and can't be exchanged with `luac` of PUC-Rio Lua.
 
-## Coroutine
+## Standard library
 
-| Status | Function                | Differences | Notes |
-| ------ | ----------------------- | ----------- | ----- |
-| ⚫️️   | `close(co)`             |             |       |
-| 🔵     | `create(f)`             |             |       |
-| ⚫️️   | `isyieldable([co])`     |             |       |
-| 🔵     | `resume(co[, vals...])` |             |       |
-| 🔵     | `running()`             |             |       |
-| 🔵     | `status(co)`            |             |       |
-| ⚫️️   | `wrap(f)`               |             |       |
-| 🔵     | `yield(args...)`        |             |       |
+Every function which is not listed as missing is available. Unless something is mentioned here, it should work like
+in PUC-Rio Lua.
 
-## Package
+### Base
 
-| Status | Function                             | Differences                                                                                     | Notes |
-| ------ | ------------------------------------ | ----------------------------------------------------------------------------------------------- | ----- |
-| ⚫️️   | (global) `require(modname)`          |                                                                                                 |       |
-| ⚫️️   | `config` (value)                     |                                                                                                 |       |
-| ❗     | `cpath` (value)                      |                                                                                                 |       |
-| ⚫️️   | `loaded` (value)                     |                                                                                                 |       |
-| ❗     | `loadlib(libname, funcname)`         |                                                                                                 |       |
-| ⚫️️   | `path` (value)                       |                                                                                                 |       |
-| ⚫️️   | `preload` (value)                    |                                                                                                 |       |
-| ⚫️️   | `searchers` (value)                  | This implementation will _definitely_ differ from PUC-Lua as piccolo does not support C loaders |       |
-| ⚫️️   | `searchpath(name, path[, sep, rep])` |                                                                                                 |       |
+`assert`, `collectgarbage`, `error`, `getmetatable`, `ipairs`, `next`, `pairs`, `pcall`, `print`, `rawget`,
+`rawlen`, `rawset`, `select`, `setmetatable`, `tonumber`, `tostring`, `type`, `_VERSION`
 
-## String
+| Function            | Difference                                                                        |
+| ------------------- | --------------------------------------------------------------------------------- |
+| `collectgarbage`    | Only `collectgarbage("count")` works. Without arguments it does nothing, all other options are an error |
+| `error`             | The second argument, `level`, is ignored. The position is never added             |
+| `getmetatable`      | Only accepts tables, everything else is an error                                  |
+| `ipairs`, `pairs`   | Return two values instead of three. This makes no difference in a `for` loop      |
+| `print`             | Only available after the firmware has called `Lua::load_print`                    |
+| `rawlen`            | Only accepts tables, not strings                                                  |
+| `_VERSION`          | Is `"issimo"`                                                                    |
 
-| Status | Function                          | Differences | Notes |
-| ------ | --------------------------------- | ----------- | ----- |
-| 🔵   | `byte(s[, i, j])`                 |             |       |
-| 🔵   | `char(args...)`                   |             |       |
-| ⚫️️   | `dump(function[, strip])`         |             |       |
-| ⚫️️   | `find(s, pattern[, init, plain])` |             |       |
-| ⚫️️   | `format(formatstring, args...)`   |             |       |
-| ⚫️️   | `gmatch(s, pattern[, init])`      |             |       |
-| ⚫️️   | `gsub(s, pattern, repl[, n])`     |             |       |
-| 🔵     | `len(s)`                          |             |       |
-| 🔵   | `lower(s)`                        |             |       |
-| ⚫️️   | `match(s, pattern[, init])`       |             |       |
-| ⚫️️   | `pack(fmt, values...)`            |             |       |
-| ⚫️️   | `packsize(fmt)`                   |             |       |
-| ⚫️️   | `rep(s, n[, sep])`                |             |       |
-| 🔵   | `reverse(s)`                      |             |       |
-| 🔵   | `sub(s, i[, j])`                  |             |       |
-| ⚫️️   | `unpack(fmt, s[, pos])`           |             |       |
-| 🔵   | `upper(s)`                        |             |       |
+Missing: `dofile`, `load`, `loadfile`, `rawequal`, `require`, `warn`, `xpcall`, `_G`
 
-## UTF8
+### `coroutine`
 
-| Status | Function                     | Differences | Notes |
-| ------ | ---------------------------- | ----------- | ----- |
-| ⚫️️   | `char(args..)`               |             |       |
-| ⚫️️   | `charpattern` (value)        |             |       |
-| ⚫️️   | `codes(s[, lax])`            |             |       |
-| ⚫️️   | `codepoints(s[, i, j, lax])` |             |       |
-| ⚫️️   | `len(s[, i, j, lax])`        |             |       |
-| ⚫️️   | `offset(s, n[, i])`          |             |       |
+`create`, `resume`, `running`, `status`, `yield`
 
-## Table
+Missing: `close`, `isyieldable`, `wrap`
 
-| Status | Function                     | Differences | Notes |
-| ------ | ---------------------------- | ----------- | ----- |
-| 🔵     | `concat(list[, sep, i, j])`  |             | Supports the `__concat` metamethod |
-| 🔵     | `insert(list, [pos,] value)` |             |       |
-| 🔵     | `move(a1, f, e, t[, a2])`    |             | Currently implemented with a Lua polyfill |
-| 🔵     | `pack(args...)`              |             |       |
-| 🔵     | `remove(list[, pos])`        |             |       |
-| 🔵     | `sort(list[, comp])`         |             | Currently implemented with a Lua polyfill using a simple merge sort, rather than PUC-Rio Lua's quicksort impl |
-| 🔵     | `unpack(list[, i, j])`       |             |       |
+There are two additional functions, which do not exist in PUC-Rio Lua:
 
-## Math
+| Function                           | Description                                                         |
+| ---------------------------------- | ------------------------------------------------------------------- |
+| `coroutine.continue(co, ...)`      | Resume `co` as a tail call, it returns directly to the caller of the current function |
+| `coroutine.yieldto(co, ...)`       | Yield from the current coroutine, and resume `co` in its place      |
 
-I'm not going over these with a fine-tooth comb, if it exists (and takes the specified number of arguments), it's considered implemented. (Except for "basic" identities like $\cos(0) = 1$ and stuff like that.)
+### `string`
 
-| Status | Function             | Differences | Notes |
-| ------ | -------------------- | ----------- | ----- |
-| 🔵     | `abs(x)`             |             |       |
-| 🔵     | `acos(x)`            |             |       |
-| 🔵     | `asin(x)`            |             |       |
-| 🔵     | `atan(y[, x])`       |             |       |
-| 🔵     | `ceil(x)`            |             |       |
-| 🔵     | `cos(x)`             |             |       |
-| 🔵     | `deg(x)`             |             |       |
-| 🔵     | `exp(x)`             |             |       |
-| 🔵     | `floor(x)`           |             |       |
-| 🔵     | `fmod(x, y)`         |             |       |
-| 🔵     | `huge` (value)       |             |       |
-| 🔵     | `log(x[, base])`     |             |       |
-| 🔵     | `max(x, args...)`    |             |       |
-| 🔵     | `maxinteger` (value) |             |       |
-| 🔵     | `min(x, args...)`    |             |       |
-| 🔵     | `mininteger` (value) |             |       |
-| 🔵     | `modf(x)`            |             |       |
-| 🔵     | `pi` (value)         |             |       |
-| 🔵     | `rad(x)`             |             |       |
-| 🔵     | `random([m, n])`     |             |       |
-| 🔵     | `randomseed([x, y])` |             |       |
-| 🔵     | `sin(x)`             |             |       |
-| 🔵     | `sqrt(x)`            |             |       |
-| 🔵     | `tan(x)`             |             |       |
-| 🔵     | `tointeger(x)`       |             |       |
-| 🔵     | `type(x)`            |             |       |
-| 🔵     | `ult(m, n)`          |             |       |
+`byte`, `char`, `len`, `lower`, `reverse`, `sub`, `upper`
 
-## I/O
+Missing: `dump`, `find`, `format`, `gmatch`, `gsub`, `match`, `pack`, `packsize`, `rep`, `unpack`
 
-I see a module in the code repo that is labelled the IO library, but it only creates the `print` global, which is not the IO module (as understood from the Lua Manual).
+### `table`
 
-| Status | Function                      | Differences                                                                                                                 | Notes |
-| ------ | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ----- |
-| ⚫️    | `close([file])`               |                                                                                                                             |       |
-| ⚫️    | `flush()`                     |                                                                                                                             |       |
-| ⚫️    | `input([file])`               |                                                                                                                             |       |
-| ⚫️    | `lines([filename, args...])`  |                                                                                                                             |       |
-| ⚫️    | `open(filename [, mode])`     |                                                                                                                             |       |
-|        | `output([file])`              |                                                                                                                             |       |
-| ⚫️/❗ | `popen(prog[, mode])`         | Might be classifiable as "C weirdness" or it's just creating another process which kinda feels as icky as the OS module imo |       |
-| ⚫️    | `read(args...)`               |                                                                                                                             |       |
-| ⚫️    | `tmpfile()`                   |                                                                                                                             |       |
-| ⚫️    | `type(obj)`                   |                                                                                                                             |       |
-| ⚫️    | `write(args...)`              |                                                                                                                             |       |
-| ⚫️    | `file:close()`                |                                                                                                                             |       |
-| ⚫️    | `file:flush()`                |                                                                                                                             |       |
-| ⚫️    | `file:lines(args...)`         |                                                                                                                             |       |
-| ⚫️    | `file:read(args...)`          |                                                                                                                             |       |
-| ⚫️    | `file:seek([whence, offset])` |                                                                                                                             |       |
-| ⚫️    | `file:setvbuf(mode[, size])`  |                                                                                                                             |       |
-| ⚫️    | `file:write(args...)`         |                                                                                                                             |       |
+`concat`, `insert`, `move`, `pack`, `remove`, `sort`, `unpack`
 
-## OS
+| Function       | Difference                                                                             |
+| -------------- | -------------------------------------------------------------------------------------- |
+| `table.concat` | Also uses the `__concat` metamethod                                                    |
+| `table.sort`   | Is a merge sort, so it needs additional memory                                         |
+| `table.unpack` | Returns at most 1000000 values                                                         |
 
-IMO this module is best in its current state, but I cannot stop one from downloading the individual pixels of Henry Cavill's side profile, so...
+### `math`
 
-| Status | Function                        | Differences                                                                                                                                                                                | Notes |
-| ------ | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----- |
-| ⚫️    | `clock()`                       |                                                                                                                                                                                            |       |
-| ⚫️    | `date([format, time])`          |                                                                                                                                                                                            |       |
-| ⚫️    | `difftime(t2, t1)`              |                                                                                                                                                                                            |       |
-| ❗     | `execute([command])`            | Because PUC-Lua requires this to be isomorphic to ISO C `system`, I can simply put this under C weirdness!                                                                                 |       |
-| ⚫️    | `exit([code, close])`           | Probably a❗, but I cannae tell you want to do                                                                                                                                             |       |
-| ⚫️    | `getenv(varname)`               | ...what is this a shell script?                                                                                                                                                            |       |
-| ⚫️    | `remove(filename)`              |                                                                                                                                                                                            |       |
-| ⚫️    | `rename(oldname, newname)`      |                                                                                                                                                                                            |       |
-| ❗     | `setlocale(locale[, category])` | This is _explictly_ not going to be implemented according to the README, along with its C weirdness brethren, I just have problems with the rest of this module. _Personnel_ problems \\s. |       |
-| ⚫️    | `time([table])`                 |                                                                                                                                                                                            |       |
-| ⚫️    | `tmpname()`                     |                                                                                                                                                                                            |       |
+Everything is available. `math.random` always starts with the same seed, use `math.randomseed` with a value that is
+provided by the firmware.
 
-## Debug
+### Other libraries
 
-As stated on the repository main page, this library for the most part is not
-implemented nor are there plans to implement due to differences between the implementations. This sections is mostly so that people might get an idea of what _is_ implemented, and what is theoretically _possible_ to implement.
+`debug`, `io`, `os`, `package`, and `utf8` do not exist. `io` and `os` depend on an operating system, so a
+firmware should provide its own functions for files, time, and similar things.
 
-| Status | Function                                  | Implementation Notes / Differences                                                                                                                                                                        | Notes |
-| ------ | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----- |
-| ⚫️    | `debug()`                                 |                                                                                                                                                                                                           |       |
-| ❗     | `gethook([thread])`                       |                                                                                                                                                                                                           |       |
-| ⚫️    | `getinfo([thread, ]f[, what])`            |                                                                                                                                                                                                           |       |
-| ⚫️    | `getlocal([thread, ]f, local)`            |                                                                                                                                                                                                           |       |
-| ⚫️    | `getmetatable(value)`                     |                                                                                                                                                                                                           |       |
-| ⚫️    | `getregistry()`                           |                                                                                                                                                                                                           |       |
-| ⚫️    | `getupvalue(f, up)`                       |                                                                                                                                                                                                           |       |
-| ⚫️    | `getuservalue(u, n)`                      |                                                                                                                                                                                                           |       |
-| ❗     | `sethook([thread, ] hook, mask[, count])` |                                                                                                                                                                                                           |       |
-| ⚫️    | `setlocal([thread, ]level, local, value)` |                                                                                                                                                                                                           |       |
-| ⚫️    | `setmetatable(value, table)`              | Interesting thing to note is that this is _not_ the base library `setmetatable`, as `debug.setmetatable`'s first argument accepts any Lua value, while `setmetatable`'s first argument _must_ be a table. |       |
-| ⚫️    | `setupvalue(f, up, value)`                |                                                                                                                                                                                                           |       |
-| ⚫️    | `setuservalue(udata, value, n)`           |                                                                                                                                                                                                           |       |
-| ⚫️    | `traceback([thread,][message, level])`    |                                                                                                                                                                                                           |       |
-| ⚫️    | `upvalueid(f, n)`                         |                                                                                                                                                                                                           |       |
-| ⚫️    | `upvaluejoin(f1, n1, f2, n2)`             |                                                                                                                                                                                                           |       |
+## Not planned
+
+  * The C API of PUC-Rio Lua, and loading libraries written in C.
+  * Hooks and most other parts of the `debug` library, because the VM works differently.
+  * Identical error messages, iteration order of tables, and details of garbage collection.

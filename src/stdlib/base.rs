@@ -340,7 +340,7 @@ pub fn load_base<'gc>(ctx: Context<'gc>) {
         }),
     );
 
-    ctx.set_global("_VERSION", "piccolo");
+    ctx.set_global("_VERSION", "issimo");
 }
 
 #[derive(Collect)]

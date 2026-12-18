@@ -1,7 +1,7 @@
 //! Scripts that use too much memory must fail with a normal Lua error.
 #![cfg(feature = "compiler")]
 
-use piccolo::{Closure, CompilerError, Executor, ExternError, Lua};
+use issimo::{Closure, CompilerError, Executor, ExternError, Lua};
 
 fn run(lua: &mut Lua, source: &str) -> Result<(), ExternError> {
     let closure = lua.load(None, source.as_bytes())?;

@@ -1,6 +1,6 @@
 #![cfg(feature = "compiler")]
 
-use piccolo::{
+use issimo::{
     async_sequence, meta_ops, Callback, CallbackReturn, Closure, Executor, ExternError, Lua,
     SequenceReturn, Table, Variadic,
 };

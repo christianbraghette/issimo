@@ -1,11 +1,28 @@
-## [0.5.3]
+# Changelog
+
+## Unreleased
+
+All changes since the fork from revision `5a7534b` of gc-arena.
+
+* **Breaking** - Replace the allocator with a compacting heap. Objects can move in between mutations, so
+  `Gc::as_ptr` is only valid during the current one. `Gc::id` is a stable identity.
+* **Breaking** - `Metrics::allocation_debt` is a `usize`, and pacing factors are `f32`.
+* **Breaking** - Remove support for `tracing`.
+* Add `GcVec`, `DynSized`, and `Tail`, for objects with a size only known at runtime.
+* Add a memory limit, and methods that return a `MemoryError` instead of aborting.
+
+## Before the fork
+
+These are the original release notes of gc-arena.
+
+### gc-arena [0.5.3]
 * Adds a `Collect` impl for `hashbrown::HashTable`.
 
-## [0.5.2]
+### gc-arena [0.5.2]
 * Add the ability to transition from a fully marked arena immediately into
   `CollectionPhase::Collecting`.
 
-## [0.5.1]
+### gc-arena [0.5.1]
 * Correct the behavior of `Arena::mark_debt` and `Arena::mark_all`
   to do what their documentation suggest and do nothing during
   `CollectionPhase::Collecting`
@@ -13,7 +30,7 @@
 * Make `StaticCollect<T>` `#[repr(transparent)]`, to support sound casting from
   `Gc<StaticCollect<T>>` to `Gc<T>`.
 
-## [0.5.0]
+### gc-arena [0.5.0]
 
 This release adds the concept of "finalization" to arenas. At the end of the
 "mark" phase, at the moment that an arena is considered "fully marked" and
@@ -35,7 +52,7 @@ is enough to implement quite complex garbage collector behavior. It can be used
 to implement "finalizer" methods on objects, "ephemeron tables", Java-style
 "reference queues" and more.
 
-## Release Highlights
+#### Release Highlights
 * New `Finalization` API.
 * New API to query the current phase of the collector.
 * Fixup the pacing algorithm for correctness and simplicity. Makes
@@ -46,7 +63,7 @@ to implement "finalizer" methods on objects, "ephemeron tables", Java-style
 * `Gc::ptr_eq` and `GcWeak::ptr_eq` now ignore metadata of `dyn` pointers,
   matching the behavior of `Rc::ptr_eq` and `Arc::ptr_eq`.
 
-## [0.4.0]
+### gc-arena [0.4.0]
 
 This release adds the ability to track *external* allocations (allocations
 which are not stored in a `Gc<T>`) which also participate in pacing the garbage
@@ -58,7 +75,7 @@ This release also adds (feature-gated) `tracing` support, which emits a span
 per GC phase (propagate, sweep, drop), and events when collection resumes and
 yields.
 
-## Release Highlights
+#### Release Highlights
 - Tracked external allocations API which participates in GC pacing.
 - Feature-gated support for a `allocator_api2::Allocator` implementation that
   automatically tracks allocation.
@@ -70,20 +87,20 @@ yields.
 - Don't fail to build by trying to implement `Collect` on `Arc<T>` for platforms
   without `Arc`.
 
-## [0.3.3]
+### gc-arena [0.3.3]
 - Actually pause for the configured amount of time in the gc, rather than the
   minimum.
 
-## [0.3.2]
+### gc-arena [0.3.2]
 - Implement `Eq`, `PartialEq`, `Ord`, `PartialOrd`, and `Hash` traits on `Gc<T>`
   similar to the traits on std smart pointers like `Rc<T>`.
 - Relax unnecessary bounds on `Collect` impls of std collections.
 - Make `Arena::remembered_size()` return reasonable values.
 
-## [0.3.1]
+### gc-arena [0.3.1]
 - Fallible `DynamicRootSet` API.
 
-## [0.3.0]
+### gc-arena [0.3.0]
 
 An enormous number of breaking API changes, too many to list, almost the entire
 API has been rethought.
@@ -91,7 +108,7 @@ API has been rethought.
 The credit goes mostly to others for the release, @Bale001, @Aaron1011,
 @dragazo, and especially @moulins.
 
-### Release Highlights
+#### Release Highlights
 - New `Arena` API that does not require macros and instead uses a `Rootable`
   trait and HRTBs for lifetime projection.
 - Methods on `Arena` to directly mutate the root type and map the root from one
@@ -115,10 +132,10 @@ Because of other API changes, anything you could do with `gc-sequence` before
 can almost certainly be expressed better either using the new 'static root API
 or with the new map API. See [this comment](https://github.com/kyren/gc-arena/pull/50#issuecomment-1538421347) for a bit more info.
 
-## [0.2.2]
+### gc-arena [0.2.2]
 - No changes, fixing a release snafu with cargo-release
 
-## [0.2.1]
+### gc-arena [0.2.1]
 - Allow using `#[collect(require_static)]` on fields
 - Add no_std compatibility for gc-arena and gc-sequence
 - Add `Collect` impl for VecDeque`, `PhantomData`.
@@ -127,7 +144,7 @@ or with the new map API. See [this comment](https://github.com/kyren/gc-arena/pu
   substantially.
 - Improve generated code for `Context::allocate` in release builds.
 
-## [0.2]
+### gc-arena [0.2]
 - API incompatible change: depend on proc-macro2, quote, and syn 1.0
 - API incompatible chagne: update synstructure to 0.12
 - API incompatible change: use the trick from the `pin-project` crate to prevent

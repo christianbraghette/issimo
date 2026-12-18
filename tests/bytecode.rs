@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use piccolo::{
+use issimo::{
     bytecode::{self, update_checksum, Bytecode, CompileOptions},
     BytecodeError, Executor, ExternError, Fuel, Lua,
 };
@@ -78,7 +78,7 @@ fn run_scripts() {
     }
 }
 
-/// Run `cargo run -p piccolo-luac -- src/stdlib/table/sort.lua` (and the same for `move.lua`) if this fails.
+/// Run `cargo run -p issimo-luac -- src/stdlib/table/sort.lua` (and the same for `move.lua`) if this fails.
 #[test]
 fn stdlib_is_up_to_date() {
     for name in ["sort", "move"] {

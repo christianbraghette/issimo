@@ -1,22 +1,44 @@
-> **This is a modified version of [gc-arena](https://github.com/kyren/gc-arena)**, based on revision
-> `5a7534b`. The allocator has been replaced by a compacting heap (see `src/heap.rs`), which has the
-> following visible differences:
->
-> - Values can be moved in between arena mutations. `Gc::as_ptr` is only valid during the current
->   mutation, use `Gc::id` as a stable identity.
-> - `GcVec` (an array with its buffer in the GC heap) and `DynSized` / `Tail` (objects with a size
->   only known at runtime) are new.
-> - `Metrics::allocation_debt` is a `usize`, pacing factors are `f32`, and there is no support for
->   `tracing`.
+# gc-arena
 
-[![crates.io](https://img.shields.io/crates/v/gc-arena)](https://crates.io/crates/gc-arena)
-[![docs.rs](https://docs.rs/gc-arena/badge.svg)](https://docs.rs/gc-arena)
-[![Build Status](https://img.shields.io/circleci/project/github/kyren/gc-arena.svg)](https://circleci.com/gh/kyren/gc-arena)
+The garbage collector of [issimo](../README.md). It provides safe, incremental, exact, cycle-detecting, and
+compacting garbage collection in isolated arenas, and is made for systems with little memory.
 
-## gc-arena
+This is a modified copy of [gc-arena](https://github.com/kyren/gc-arena) by kyren and contributors, based on
+revision `5a7534b`. It has the same name as the original crate, but is not compatible with it and is not published
+on crates.io.
 
-This repo is home to the `gc-arena` crate, which provides Rust with garbage
-collected arenas and a means of safely interacting with them.
+## Differences from the original
+
+  * The allocator is a compacting heap (see [`src/heap.rs`](src/heap.rs)). Values can move in between arena
+    mutations: `Gc::as_ptr` is only valid during the current mutation, use `Gc::id` as a stable identity.
+  * `GcVec` is an array with its buffer in the heap, and `DynSized` and `Tail` are for objects with a size that is
+    only known at runtime.
+  * `Metrics::set_memory_limit` sets a maximum for the memory usage. There are methods that return a `MemoryError`
+    if there is not enough memory, instead of aborting.
+  * `Metrics::allocation_debt` is a `usize`, and pacing factors are `f32`.
+  * There is no support for `tracing`, and it is always `no_std`.
+
+## How the heap works
+
+A `Gc` pointer points to a small *handle*, which never moves and contains the current address of the object. `Gc`
+is `Copy` and has the size of a pointer. Every access goes through the handle, in exchange moving an object only
+requires changing a single pointer.
+
+Objects are allocated one after another in chunks (4KB on 32-bit systems). While sweeping, the ones that are still
+in use are moved together into the space left by the others, and empty chunks are given back to the global
+allocator. This can be paused after every object, so compacting does not need a long pause.
+
+Not compacted are:
+
+  * Objects larger than a quarter of a chunk (1KB on 32-bit systems), which are allocated separately.
+  * The handles, which need 8 bytes per object on 32-bit systems. The space of unused ones is reused.
+  * External allocations, for example a `Vec` inside of an object. `allocator_api::MetricsAlloc` counts them as a
+    part of the memory usage.
+
+Collection is incremental mark-and-sweep, similar to PUC-Rio Lua. Allocating accumulates "debt", which determines
+how much work the next collection step does. `Pacing` configures this.
+
+## Why it is safe
 
 The `gc-arena` crate, along with its helper crate `gc-arena-derive`, provides
 allocation with safe, incremental, exact, cycle-detecting garbage collection
@@ -51,67 +73,29 @@ collection in isolated garbage collected arenas. All garbage collected pointers
 must forever live inside only this arena, and pointers from different arenas are
 prevented from being stored in the wrong arena.
 
-See [this blog post](https://kyju.org/blog/rust-safe-garbage-collection/) for a
-more in-depth tour of the crate's design. It is quite dense, but it explains
-everything necessary to fully understand the machinery used in the included
-[linked list example](https://github.com/kyren/gc-arena/blob/master/examples/linked_list.rs).
+[This article by kyren](https://kyju.org/blog/rust-safe-garbage-collection/)
+explains this design in depth. It describes the original crate, so the parts about memory allocation do not apply
+here.
 
-## Use cases
+## Limitations
 
-This crate was developed primarily as a means of writing VMs for garbage
-collected languages in safe Rust, but there are probably many more uses than
-just this.
+  * An arena can only be used by a single thread. There can be multiple independent arenas.
+  * There is no collection during a mutation, so code that allocates a lot has to return from `mutate` regularly.
 
-## Current status and TODOs
+## Tests
 
-Basically usable and safe! It is used by the Adobe Flash Player emulator
-[Ruffle](https://github.com/ruffle-rs/ruffle) for its ActionScript VM as well
-as some other projects (like my own stackless Lua runtime
-[piccolo](https://github.com/kyren/piccolo), for which the crate was originally
-designed)
+```sh
+cargo test -p gc-arena
+```
 
-The collection algorithm is an incremental mark-and-sweep algorithm very similar
-to the one in PUC-Rio Lua, and is optimized primarily for low pause time. During
-mutation, allocation "debt" is accumulated, and this "debt" determines the
-amount of work that the next call to `Arena::collect` will do.
+## Prior art
 
-The pointers held in arenas (spelled `Gc<'gc, T>`) are zero-cost raw pointers.
-They implement `Copy` and are pointer sized, and no bookkeeping at all is done
-during mutation. 
-
-Some notable current limitations:
-
-* Allocating DSTs is currently somewhat painful due to limitations in Rust. It
-  is possible to  have `Gc` pointers to DSTs, and there is a replacement for
-  unstable `Unsize` coercion, but there is no support for directly allocating
-  arbitrarily sized DSTs.
-
-* There is no support at all for multi-threaded allocation and collection.
-  The basic lifetime and safety techniques here would still work in an arena
-  supporting multi-threading, but this crate does not support this. It is
-  optimized for single threaded use and multiple, independent arenas.
-  
-* The `Collect` trait does not provide a mechanism to move objects once they are
-  allocated, so this limits the types of collectors that could be written. This
-  is achievable but no work has been done towards this.
-
-## Prior Art
-
-The ideas here are mostly not mine. Much of the user-facing design is borrowed
-heavily from [rust-gc](
-https://manishearth.github.io/blog/2015/09/01/designing-a-gc-in-rust/),
-and the idea of using "generativity" comes from [You can't spell trust without
-Rust](https://raw.githubusercontent.com/Gankro/thesis/master/thesis.pdf). The
-design of the actual garbage collection system itself borrows heavily from the
-incremental mark-and-sweep collector in Lua 5.4.
+The user-facing design of the original is based on
+[rust-gc](https://manishearth.github.io/blog/2015/09/01/designing-a-gc-in-rust/), and the idea of using
+"generativity" comes from [You can't spell trust without
+Rust](https://raw.githubusercontent.com/Gankro/thesis/master/thesis.pdf). Marking is based on the incremental
+collector in Lua 5.4.
 
 ## License
 
-Everything in this repository is licensed under either of:
-
-* MIT license [LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT
-* Creative Commons CC0 1.0 Universal Public Domain Dedication
-  [LICENSE-CC0](LICENSE-CC0) or
-  https://creativecommons.org/publicdomain/zero/1.0/
-
-at your option.
+This is licensed under the MIT license, see [LICENSE](LICENSE).

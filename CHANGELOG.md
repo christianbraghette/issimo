@@ -1,43 +1,63 @@
+# Changelog
+
 ## Unreleased
-- **Breaking** - The crate is always `no_std`. Remove the `std` feature, the `io` module, `Lua::full`,
-  `Lua::load_io`, the examples, and the `piccolo-util` crate
-- The `Debug` output of a `Closure` does not contain its prototype anymore
-- **Breaking** - Use 32-bit integers and floats
-- **Breaking** - Use a compacting garbage collector, `RawTable` methods which can allocate now
-  require a `&Mutation`
-- **Breaking** - `String::from_buffer` is replaced by `String::build`, only strings up to 40 bytes are
-  interned
-- Running out of memory is now a Lua error. Add `Lua::set_memory_limit`, `Lua::load`,
-  `CallbackReturn::Retry`, and methods that can return a `MemoryError`
-- **Breaking** - `Table::set` and `Table::set_raw` return a `TableError`
-- `__index` and `__newindex` chains of tables are followed without allocating memory
-- Limit the nesting of source code by the stack space that is required to compile it, including long
-  chains of operators, which had no limit before. Add `Lua::set_max_nesting`
-- **Breaking** - Add a `max_nesting` parameter to `compiler::parse_chunk`, rename
-  `ParseErrorKind::RecursionLimit` to `NestingLimit`
-- Fix panics and an endless loop in the compiler when a function uses all 256 registers
-- Add precompiled bytecode that is verified and then executed directly from flash memory, with
-  `Lua::load_bytecode`, `include_bytecode!`, and the `piccolo-luac` crate
-- Add the `compiler` feature, enabled by default. Firmware that only runs bytecode does not need it
-- **Breaking** - `OpCode` is a 32-bit integer with a documented format, and
-  `FunctionPrototype::opcodes` and `opcode_line_numbers` are a `ProtoSlice`
-- Fix objects being freed while they are still in use, if the heap grows while the garbage collector looks
-  for objects that did not fit in its queue
-- Fix `table.insert` and `table.remove` never giving back control if `__len` returns a huge length
-- Fix running out of memory with many nested coroutines, and locals not being set to nil when a function
-  uses all 256 registers
-- Add `Interrupt`, to pause and resume Lua code from interrupt handlers or other tasks, and
-  `Lua::execute_async` to run it as part of any async executor
-- Add `Lua::load_print`, `Lua::set_gc_pacing` and `Lua::reserved_memory`
-- Hexadecimal integers wrap around, as in PUC-Rio Lua
-- Fix incorrect comparisons between large integers and floats, `%` overflows, and `math.floor` /
-  `math.ceil` of large integers
+
+All changes since issimo was forked from piccolo 0.3.3.
+
+### Breaking changes
+
+- The crate is renamed from `piccolo` to `issimo`, and `_VERSION` is `"issimo"`
+- The license is only MIT, and no longer MIT or CC0
+- Integers are `i32` and floats are `f32`
+- The crate is always `no_std`. Remove the `std` feature, the `io` module, `Lua::full`, `Lua::load_io`,
+  the examples, and the `piccolo-util` crate
+- Use a compacting garbage collector. `RawTable` methods that can allocate require a `&Mutation`
+- `String::from_buffer` is replaced by `String::build`, and only strings up to 40 bytes are interned
+- `Table::set` and `Table::set_raw` return a `TableError`
+- `OpCode` is a 32-bit integer with a documented format, `FunctionPrototype::opcodes` and
+  `opcode_line_numbers` are a `ProtoSlice`
+- `compiler::parse_chunk` has a `max_nesting` parameter, and `ParseErrorKind::RecursionLimit` is now
+  `NestingLimit`
+- The `Debug` output of a `Closure` does not contain its prototype
 - `table.unpack` is limited to 1000000 values
 
-## [0.3.3]
+### Added
+
+- Precompiled bytecode that is executed directly from flash memory, with `Lua::load_bytecode`,
+  `include_bytecode!`, and the `issimo-luac` crate. It is verified when loading it, or only once with
+  `Bytecode::verify` and `Lua::load_verified_bytecode`
+- The `compiler` feature, enabled by default. Firmware that only runs bytecode does not need it
+- `Interrupt`, to pause and resume Lua code from interrupt handlers or other tasks, and
+  `Lua::execute_async` to run it as part of any async executor
+- Running out of memory is a Lua error. Add `Lua::set_memory_limit`, `Lua::load`, `CallbackReturn::Retry`,
+  and methods that can return a `MemoryError`
+- `Lua::set_max_nesting`. The nesting of source code is limited by the stack space that is required to
+  compile it, including long chains of operators, which had no limit before
+- `Lua::load_print`, `Lua::set_gc_pacing`, `Lua::memory_usage`, and `Lua::reserved_memory`
+
+### Changed
+
+- Hexadecimal integers wrap around, as in PUC-Rio Lua
+- `__index` and `__newindex` chains of tables are followed without allocating memory
+
+### Fixed
+
+- Panics and an endless loop in the compiler, and locals not being set to nil, when a function uses all
+  256 registers
+- `table.insert` and `table.remove` never giving back control if `__len` returns a huge length
+- Running out of memory with many nested coroutines
+- Incorrect comparisons between large integers and floats, `%` overflows, and `math.floor` / `math.ceil` of
+  large integers
+
+## Before the fork
+
+These are the original release notes of piccolo. Some of what they describe has been removed since then, like
+`piccolo-util`.
+
+### piccolo [0.3.3]
 * Bugfix to not reset live threads held in upvalues of dead threads.
 
-## [0.3.2]
+### piccolo [0.3.2]
 
 * Bugfix for tail-calling uncallable values. Fixes internal panics.
 * Major bugfix for finalization, make sure to transition the collector
@@ -58,14 +78,14 @@
   @Jengamon.
 * Better match PUC-Rio Lua behavior with longstring newlines.
 
-## [0.3.1]
+### piccolo [0.3.1]
 
 Small fixups from 0.3
 
 * Actually export `ExecutorInner`
 * Add a missing `#[doc(hidden)]` around an internal macro.
 
-## [0.3]
+### piccolo [0.3]
 
 Huge release! Much safer `Executor` API that no longer requires recursion
 from Rust -> Lua -> Rust for Rust callbacks to call Lua functions, eliminating
@@ -117,7 +137,7 @@ improvements, and more!
 - Clean up general ptr handling and allow the user to access internal `Gc`
   pointers in all cases, allows for weak pointers to all pointer types.
 
-## [0.2]
+### piccolo [0.2]
 - Allow `Thread` to be forcibly reset to a stopped state.
 - Improve the `Table` API, add functions that skip `IntoValue` conversion and
   simplify `Table::next`.
@@ -136,5 +156,5 @@ improvements, and more!
 - Guard against arbitrary recursion depth of callbacks (only ever a risk for
   Threads calling callbacks on *other* Threads, aka Lua coroutines).
 
-## [0.1.1]
+### piccolo [0.1.1]
 - Initial crates.io release

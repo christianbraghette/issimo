@@ -10,7 +10,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
 
-use piccolo::{
+use issimo::{
     bytecode::{self, CompileOptions},
     Executor, ExternError, Lua,
 };

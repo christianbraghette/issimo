@@ -9,9 +9,9 @@ members = [
 [workspace.package]
 version = "0.3.3"
 edition = "2021"
-authors = ["kyren <catherine@kyju.org>"]
+authors = ["kyren <catherine@kyju.org>", "Christian Braghette <christian@braghette.com>"]
 license = "MIT"
-repository = "https://github.com/kyren/piccolo"
+repository = "https://github.com/christianbraghette/issimo"
 
 [workspace.dependencies]
 allocator-api2 = { version = "0.2", default-features = false, features = ["alloc"] }
@@ -24,7 +24,7 @@ portable-atomic-util = { version = "0.2", default-features = false, features = [
 thiserror = { version = "2.0", default-features = false }
 
 [package]
-name = "piccolo"
+name = "issimo"
 description = "Stackless Lua VM implemented in pure Rust"
 readme = "README.md"
 version.workspace = true

@@ -1,6 +1,6 @@
 #![cfg(feature = "compiler")]
 
-use piccolo::{Closure, Executor, ExternError, Lua};
+use issimo::{Closure, Executor, ExternError, Lua};
 
 #[test]
 fn weak_threads_close() -> Result<(), ExternError> {

@@ -1,7 +1,7 @@
 #![cfg(feature = "compiler")]
 
 use gc_arena::{lock::Lock, Collect, Gc, Rootable};
-use piccolo::{Callback, CallbackReturn, Closure, Executor, Lua, UserData, Value};
+use issimo::{Callback, CallbackReturn, Closure, Executor, Lua, UserData, Value};
 
 #[derive(Collect)]
 #[collect(no_drop)]

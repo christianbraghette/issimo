@@ -12,14 +12,14 @@
 //! and `script` is a valid Lua script.
 #![cfg(feature = "compiler")]
 
-use piccolo::{Closure, Executor, Lua};
+use issimo::{Closure, Executor, Lua};
 use std::{fs::read_dir, io::BufRead, path::PathBuf, sync::mpsc::channel};
 
 use crate::collected_print::print_callback;
 
 mod collected_print {
     use gc_arena::Collect;
-    use piccolo::{
+    use issimo::{
         meta_ops::{self, MetaResult},
         BoxSequence, Callback, CallbackReturn, Context, Execution, Sequence, SequencePoll, Stack,
         Value,
@@ -30,7 +30,7 @@ mod collected_print {
         sync::mpsc::Sender,
     };
 
-    pub fn print_callback<'gc>(ctx: piccolo::Context<'gc>, tx: Sender<Vec<u8>>) -> Callback<'gc> {
+    pub fn print_callback<'gc>(ctx: issimo::Context<'gc>, tx: Sender<Vec<u8>>) -> Callback<'gc> {
         Callback::from_fn(
             &ctx,
             move |ctx: Context<'_>, _: Execution<'_, '_>, mut stack: Stack<'_, '_>| {
@@ -62,7 +62,7 @@ mod collected_print {
             ctx: Context<'gc>,
             _exec: Execution<'gc, '_>,
             mut stack: Stack<'gc, '_>,
-        ) -> Result<SequencePoll<'gc>, piccolo::Error<'gc>> {
+        ) -> Result<SequencePoll<'gc>, issimo::Error<'gc>> {
             while let Some(value) = stack.pop_back() {
                 match meta_ops::tostring(ctx, value)? {
                     MetaResult::Value(v) => {

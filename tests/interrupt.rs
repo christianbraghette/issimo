@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use piccolo::{Callback, CallbackReturn, Executor, Fuel, Interrupt, Lua, StashedExecutor};
+use issimo::{Callback, CallbackReturn, Executor, Fuel, Interrupt, Lua, StashedExecutor};
 
 fn start(lua: &mut Lua, source: &str) -> StashedExecutor {
     let closure = lua.load(None, source.as_bytes()).unwrap();

@@ -1,27 +1,27 @@
-//! Compiles Lua scripts to bytecode for `piccolo`. This runs on a computer, and not on the device.
+//! Compiles Lua scripts to bytecode for `issimo`. This runs on a computer, and not on the device.
 //!
-//! There is a command line tool, `piccolo-luac`, but scripts can also be compiled as a part of the firmware.
+//! There is a command line tool, `issimo-luac`, but scripts can also be compiled as a part of the firmware.
 //! Add this crate to the `[build-dependencies]`, and call [`build`] in `build.rs`:
 //!
 //! ```no_run
 //! fn main() {
-//!     piccolo_luac::build("src/main.lua");
+//!     issimo_luac::build("src/main.lua");
 //! }
 //! ```
 //!
-//! Then load it in the firmware, where `piccolo` is used with `default-features = false`:
+//! Then load it in the firmware, where `issimo` is used with `default-features = false`:
 //!
 //! ```ignore
-//! static MAIN: &[u8] = piccolo::include_bytecode!(concat!(env!("OUT_DIR"), "/main.luac"));
+//! static MAIN: &[u8] = issimo::include_bytecode!(concat!(env!("OUT_DIR"), "/main.luac"));
 //!
 //! let closure = lua.load_bytecode(MAIN)?;
 //! ```
 
 use std::{env, error::Error, fs, path::Path, thread};
 
-// `piccolo` needs an implementation of this, which is normally provided by the firmware.
+// `issimo` needs an implementation of this, which is normally provided by the firmware.
 use critical_section as _;
-use piccolo::bytecode::{self, Bytecode, CompileOptions};
+use issimo::bytecode::{self, Bytecode, CompileOptions};
 
 // The main thread does not have enough stack space for this on some systems.
 const MAX_NESTING: usize = 1000;

@@ -3,8 +3,8 @@ use std::{env, fs, path::PathBuf, process::ExitCode};
 const USAGE: &str = "\
 Compile a Lua script to bytecode, which can be loaded with `Lua::load_bytecode`.
 
-Usage: piccolo-luac [options] <script.lua>
-       piccolo-luac --check <script.luac>
+Usage: issimo-luac [options] <script.lua>
+       issimo-luac --check <script.luac>
 
 Options:
   -o <file>    Output file, the default is the name of the script with the extension `.luac`
@@ -17,7 +17,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("piccolo-luac: {err}");
+            eprintln!("issimo-luac: {err}");
             ExitCode::FAILURE
         }
     }
@@ -50,7 +50,7 @@ fn run() -> Result<(), String> {
     let data = fs::read(&input).map_err(|err| format!("{}: {err}", input.display()))?;
 
     if check {
-        piccolo_luac::verify(&data).map_err(|err| format!("{}: {err}", input.display()))?;
+        issimo_luac::verify(&data).map_err(|err| format!("{}: {err}", input.display()))?;
         println!("{}: ok", input.display());
         return Ok(());
     }
@@ -60,7 +60,7 @@ fn run() -> Result<(), String> {
         return Err("the output would overwrite the script, use -o".into());
     }
     let name = input.file_name().unwrap_or_default().to_string_lossy();
-    let bytecode = piccolo_luac::compile(&name, &data, strip)?;
+    let bytecode = issimo_luac::compile(&name, &data, strip)?;
     fs::write(&output, &bytecode).map_err(|err| format!("{}: {err}", output.display()))?;
     println!("{}: {} bytes", output.display(), bytecode.len());
     Ok(())

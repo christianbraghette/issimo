@@ -4,7 +4,7 @@
 use std::fs::{read, read_dir};
 
 use gc_arena::metrics::Pacing;
-use piccolo::{Closure, Executor, ExternError, Fuel, Lua};
+use issimo::{Closure, Executor, ExternError, Fuel, Lua};
 
 fn run(source: &[u8], name: &str, fuel_per_step: i32, pacing: Pacing) -> Result<(), ExternError> {
     let mut lua = Lua::core();

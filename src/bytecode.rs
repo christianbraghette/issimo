@@ -1,6 +1,6 @@
 //! Precompiled Lua code, which can be executed directly from flash memory.
 //!
-//! Bytecode is created on a computer by `piccolo-luac`, which is both a command line tool and a library for
+//! Bytecode is created on a computer by `issimo-luac`, which is both a command line tool and a library for
 //! build scripts. Loading it does not require the compiler, so firmware should disable the default
 //! `compiler` feature. The opcodes, line numbers, and strings are used in place and not copied to RAM, see
 //! [`Lua::load_bytecode`](crate::Lua::load_bytecode).
@@ -811,7 +811,7 @@ mod write {
 
     /// Compile a script to bytecode.
     ///
-    /// This does not need any [`Lua`](crate::Lua) instance. It is easier to use the `piccolo-luac` crate inside
+    /// This does not need any [`Lua`](crate::Lua) instance. It is easier to use the `issimo-luac` crate inside
     /// of a build script.
     pub fn compile(source: &[u8], options: CompileOptions) -> Result<Vec<u8>, CompilerError> {
         let mut interner = BasicInterner::default();

@@ -113,7 +113,7 @@ pub fn load_table<'gc>(ctx: Context<'gc>) {
 
     table.set_field(ctx, "insert", Callback::from_fn(&ctx, table_insert_impl));
 
-    // These are created with `piccolo-luac` (there is a test that checks it), so that the compiler is not
+    // These are created with `issimo-luac` (there is a test that checks it), so that the compiler is not
     // needed to load them.
     let func = Closure::load_bytecode(ctx, crate::include_bytecode!("table/sort.luac")).unwrap();
     table.set_field(ctx, "sort", func);

@@ -3,7 +3,7 @@
 
 use std::thread;
 
-use piccolo::{
+use issimo::{
     compiler::{CompileErrorKind, ParseError, ParseErrorKind},
     Closure, CompilerError, Executor, Lua,
 };
