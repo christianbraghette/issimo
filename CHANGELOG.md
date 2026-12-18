@@ -6,7 +6,7 @@ The first version of issimo. These are all changes since it was forked from picc
 
 ### Breaking changes
 
-- The crate is renamed from `piccolo` to `issimo`, and `_VERSION` is `"issimo"`
+- The crate is renamed from `piccolo` to `issimo`, and `_VERSION` is `"Lua 5.4"`
 - The modified garbage collector is a separate crate, `issimo-gc`, instead of `gc-arena`
 - The license is only MIT, and no longer MIT or CC0
 - Integers are `i32` and floats are `f32`
@@ -21,6 +21,8 @@ The first version of issimo. These are all changes since it was forked from picc
   `NestingLimit`
 - The `Debug` output of a `Closure` does not contain its prototype
 - `table.unpack` is limited to 1000000 values
+- Errors of Lua code are strings with the position and the name of the variable, as in PUC-Rio Lua, and not a
+  `RuntimeError`. This also applies to a `TypeError` in a callback, which now contains the index of the argument
 
 ### Added
 
@@ -36,13 +38,26 @@ The first version of issimo. These are all changes since it was forked from picc
   compile it, including long chains of operators, which had no limit before
 - `Lua::load_print`, `Lua::set_gc_pacing`, `Lua::memory_usage`, and `Lua::reserved_memory`
 
+- Variables with the attribute `<close>`, weak tables, and `__gc`, `__close`, `__name`, and `__metatable`
+- Methods of strings, `string.find`, `format`, `gmatch`, `gsub`, `match`, and `rep`
+- `load`, `rawequal`, `xpcall`, `_G`, all options of `collectgarbage`, and `coroutine.close`, `isyieldable`, and `wrap`
+- `ErrorMessage`, `Execution::error_with_position`, `Context::set_string_metatable`, and
+  `Table::set_metatable_with_fields`
+
 ### Changed
 
+- Floats are converted to strings in the same way as in PUC-Rio Lua, like `3.0` and `1e+15`
+- Numeric `for` loops can't overflow, and check their values before the first iteration
+- Arithmetic on strings that contain integers has an integer as the result, and shifts by a negative number of
+  bits go into the other direction
 - Hexadecimal integers wrap around, as in PUC-Rio Lua
 - `__index` and `__newindex` chains of tables are followed without allocating memory
 
 ### Fixed
 
+- Constant variables could be changed by a function inside of another function that uses them
+- Labels that are already defined were not always an error, and `--[=` was always a long comment
+- `tonumber` accepted `"inf"` and `"nan"`
 - Panics and an endless loop in the compiler, and locals not being set to nil, when a function uses all
   256 registers
 - `table.insert` and `table.remove` never giving back control if `__len` returns a huge length

@@ -17,7 +17,7 @@ const ENDLESS: &[(&str, &str)] = &[
     ("tables", "local t = nil while true do t = { t } end"),
     ("closures", "local f = nil while true do local g = f f = function() return g end end"),
     ("recursion", "local function f() return 1 + f() end f()"),
-    ("callback recursion", "local function f() local ok, e = pcall(f) error(e) end f() error('not enough memory', 0)"),
+    ("callback recursion", "local function f() local ok, e = pcall(f) error(e, 0) end f() error('not enough memory', 0)"),
     ("metamethod", "local t = setmetatable({}, {}) getmetatable(t).__index = function(t, k) return t[k + 1] end return t[1]"),
     ("varargs", "local function f(...) return f(1, 2, 3, 4, 5, 6, 7, 8, ...) end f()"),
     ("coroutines", "local t = {} while true do local c = coroutine.create(function() coroutine.yield() end) coroutine.resume(c) t[#t + 1] = c end"),

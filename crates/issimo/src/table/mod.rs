@@ -1,4 +1,4 @@
-mod raw;
+pub(crate) mod raw;
 mod table;
 
 pub use self::{

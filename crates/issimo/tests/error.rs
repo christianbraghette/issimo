@@ -25,7 +25,9 @@ fn error_unwind() -> Result<(), ExternError> {
     lua.finish(&executor).unwrap();
     lua.try_enter(|ctx| {
         match ctx.fetch(&executor).take_result::<()>(ctx)? {
-            Err(Error::Lua(LuaError(Value::String(s)))) => assert!(s == "test error"),
+            Err(Error::Lua(LuaError(Value::String(s)))) => {
+                assert!(s == "<anonymous>:3: test error")
+            }
             _ => panic!("wrong error returned"),
         }
         Ok(())

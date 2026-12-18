@@ -8,6 +8,13 @@
 //! `i32`. Because of this, comparisons between integers and floats must never be implemented by
 //! casting the integer to a float.
 
+use core::{
+    fmt::{self, Write},
+    str,
+};
+
+use crate::value::ByteWriter;
+
 /// The type of Lua integers.
 pub type Integer = i32;
 
@@ -98,7 +105,8 @@ pub fn integer_modulo(a: Integer, b: Integer) -> Option<Integer> {
 #[inline]
 pub fn number_modulo(a: Number, b: Number) -> Number {
     let r = fmod(a, b);
-    if r * b < 0.0 {
+    // Multiplying them would underflow for very small numbers.
+    if (r < 0.0 && b > 0.0) || (r > 0.0 && b < 0.0) {
         r + b
     } else {
         r
@@ -135,6 +143,94 @@ libm_functions! {
     asin(n) = asinf;
     acos(n) = acosf;
     atan2(a, b) = atan2f;
+}
+
+/// Displays a float like PUC-Rio Lua does, which is `%.7g` with a `.0` if it would look like an integer.
+pub fn display_number(n: Number) -> impl fmt::Display {
+    struct DisplayNumber(Number);
+
+    impl fmt::Display for DisplayNumber {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let n = self.0;
+            if n.is_sign_negative() {
+                f.write_str("-")?;
+            }
+            if n.is_nan() {
+                return f.write_str("nan");
+            } else if n.is_infinite() {
+                return f.write_str("inf");
+            }
+            let mut buffer = [0; 24];
+            let mut writer = ByteWriter(&mut buffer);
+            write_general(&mut writer, n.abs(), 7, false)?;
+            let unused = writer.0.len();
+            let text = &buffer[..buffer.len() - unused];
+            f.write_str(str::from_utf8(text).map_err(|_| fmt::Error)?)?;
+            if text.iter().all(|c| c.is_ascii_digit()) {
+                f.write_str(".0")?;
+            }
+            Ok(())
+        }
+    }
+
+    DisplayNumber(n)
+}
+
+/// Write a positive and finite number like `%g` in C. The precision is the number of significant digits, it
+/// must be from 1 to 99. Trailing zeros are only kept if `alternate` is set.
+pub(crate) fn write_general(
+    f: &mut impl Write,
+    n: Number,
+    precision: usize,
+    alternate: bool,
+) -> fmt::Result {
+    // This always has the form `d.ddde-dd`, with the last digit correctly rounded.
+    let mut buffer = [0; 112];
+    let mut writer = ByteWriter(&mut buffer);
+    write!(writer, "{:.*e}", precision - 1, n)?;
+    let unused = writer.0.len();
+    let end = buffer.len() - unused;
+    if precision > 1 {
+        // Remove the point
+        buffer[..2].reverse();
+    }
+    let digits_start = (precision > 1) as usize;
+    let digits_end = digits_start + precision;
+    let exponent: i32 = str::from_utf8(&buffer[digits_end + 1..end])
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or(fmt::Error)?;
+    let digits = &buffer[digits_start..digits_end];
+    let len = if alternate {
+        precision
+    } else {
+        digits.iter().rposition(|&d| d != b'0').map_or(1, |i| i + 1)
+    };
+    let digits = str::from_utf8(digits).map_err(|_| fmt::Error)?;
+
+    if !(-4..precision as i32).contains(&exponent) {
+        f.write_str(&digits[..1])?;
+        if len > 1 || alternate {
+            f.write_str(".")?;
+            f.write_str(&digits[1..len])?;
+        }
+        let sign = if exponent < 0 { '-' } else { '+' };
+        write!(f, "e{sign}{:02}", exponent.unsigned_abs())
+    } else if exponent < 0 {
+        f.write_str("0.")?;
+        for _ in 1..-exponent {
+            f.write_str("0")?;
+        }
+        f.write_str(&digits[..len])
+    } else {
+        let point = exponent as usize + 1;
+        f.write_str(&digits[..point])?;
+        if len > point || alternate {
+            f.write_str(".")?;
+            f.write_str(&digits[point..len.max(point)])?;
+        }
+        Ok(())
+    }
 }
 
 /// A small and fast pseudorandom number generator (xoshiro128++). Not cryptographically secure.
@@ -270,6 +366,38 @@ mod tests {
             }
             assert_eq!(integer_modulo(a, 0), None);
             assert_eq!(integer_floor_div(a, 0), None);
+        }
+    }
+
+    #[test]
+    fn number_format() {
+        use std::string::ToString;
+
+        // The output of `string.format("%.7g")`, with ".0" where `tostring` adds it.
+        for (n, expected) in [
+            (0.0, "0.0"),
+            (-0.0, "-0.0"),
+            (3.0, "3.0"),
+            (0.1, "0.1"),
+            (-1.5, "-1.5"),
+            (100000.0, "100000.0"),
+            (1234567.0, "1234567.0"),
+            (1e7, "1e+07"),
+            (16777216.0, "1.677722e+07"),
+            (1e15, "1e+15"),
+            (3.4028235e38, "3.402823e+38"),
+            (0.0001, "0.0001"),
+            (0.00012345, "0.00012345"),
+            (0.00001, "1e-05"),
+            (1e-45, "1.401298e-45"),
+            (core::f32::consts::PI, "3.141593"),
+            (999999.94, "999999.9"),
+            (9999999.0, "9999999.0"),
+            (Number::INFINITY, "inf"),
+            (Number::NEG_INFINITY, "-inf"),
+            (Number::NAN.copysign(1.0), "nan"),
+        ] {
+            assert_eq!(display_number(n).to_string(), expected);
         }
     }
 

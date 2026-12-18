@@ -7,12 +7,12 @@ The first version of issimo-gc. These are all changes since the fork from revisi
 
 * **Breaking** - The crates are renamed from `gc-arena` and `gc-arena-derive` to `issimo-gc` and
   `issimo-gc-derive`.
-
 * **Breaking** - Replace the allocator with a compacting heap. Objects can move in between mutations, so
   `Gc::as_ptr` is only valid during the current one. `Gc::id` is a stable identity.
 * **Breaking** - `Metrics::allocation_debt` is a `usize`, and pacing factors are `f32`.
 * **Breaking** - Remove support for `tracing`.
 * Add `GcVec`, `DynSized`, and `Tail`, for objects with a size only known at runtime.
+* Add `GcVec::trace_buffer`, for collections with weak references.
 * Add a memory limit, and methods that return a `MemoryError` instead of aborting.
 
 ## Before the fork

@@ -350,7 +350,7 @@ impl Context {
         self.gray_scan_capacity.set(capacity);
     }
 
-    /// Find a gray object which is not in the (empty) gray queues.
+    /// Find a gray object which may not be in any queue. The normal gray queue must be empty.
     fn scan_gray(&self) -> Option<GcBox> {
         let heap = self.heap.borrow();
         let capacity = heap.handle_capacity();
@@ -439,22 +439,24 @@ impl Context {
 
     /// Trace one object. Returns false if there is nothing left to trace.
     fn mark_step<R: Collect + ?Sized>(&self, root: &R) -> bool {
-        // We look for an object first in the normal gray queue, then the "gray again" queue.
-        // Objects from the normal gray queue count as regular work, but objects which are gray a
-        // second time have already been counted as work, so we don't double count them. Processing
-        // "gray again" objects later also gives them more time to be mutated again without
-        // triggering another write barrier.
-        let gray = self.gray.borrow_mut().pop();
+        // We look for an object first in the normal gray queue, then for all objects which did not fit in
+        // there, and then in the "gray again" queue. Objects from the normal gray queue count as regular
+        // work, but objects which are gray a second time have already been counted as work, so we don't
+        // double count them. Processing "gray again" objects last also gives them more time to be mutated
+        // again without triggering another write barrier.
+        let gray = self.gray.borrow_mut().pop().or_else(|| self.scan_gray());
         let next_gray = if let Some(gc_box) = gray {
             self.metrics.mark_gc_traced(gc_box.size_of_box());
             Some(gc_box)
         } else {
-            let gray_again = self.gray_again.borrow_mut().pop();
-            gray_again.or_else(|| {
-                let gc_box = self.scan_gray()?;
-                self.metrics.mark_gc_traced(gc_box.size_of_box());
-                Some(gc_box)
-            })
+            let mut gray_again = self.gray_again.borrow_mut();
+            loop {
+                match gray_again.pop() {
+                    // This has already been found by `scan_gray`, and has not been changed since then.
+                    Some(gc_box) if gc_box.color() != GcColor::Gray => {}
+                    next => break next,
+                }
+            }
         };
 
         if let Some(gc_box) = next_gray {

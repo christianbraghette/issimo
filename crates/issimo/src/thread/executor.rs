@@ -12,10 +12,11 @@ use crate::{
     thread::BadThreadMode,
     types::{FunctionRef, LineNumber},
     CallbackReturn, Context, Error, FromMultiValue, Fuel, Function, IntoMultiValue, SequencePoll,
-    Stack, String, Thread, ThreadMode, Variadic,
+    Stack, String, Thread, ThreadMode, Value, Variadic,
 };
 
 use super::{
+    debug::{add_position, callback_error, line_number, vm_error},
     thread::{Frame, LuaFrame, ThreadState},
     vm::run_vm,
 };
@@ -87,7 +88,9 @@ impl<'gc> Hash for Executor<'gc> {
 }
 
 impl<'gc> Executor<'gc> {
-    const VM_GRANULARITY: u32 = 64;
+    // This is a prime number, so that garbage is not collected at the same instruction of a small loop every
+    // time. Registers that are not used anymore can still refer to an object at some of them.
+    const VM_GRANULARITY: u32 = 61;
 
     const FUEL_PER_CALLBACK: i32 = 8;
     const FUEL_PER_SEQ_STEP: i32 = 4;
@@ -270,7 +273,7 @@ impl<'gc> Executor<'gc> {
                         } else if let Err(err) =
                             to_thread.resume(ctx, Variadic(top_state.stack.drain(bottom..)))
                         {
-                            top_state.frames.push(Frame::Error(err.into()));
+                            top_state.frames.push(Frame::Error(resume_error(ctx, err)));
                         } else {
                             top_state.frames.push(Frame::Yielded);
                             thread_stack.pop();
@@ -299,7 +302,7 @@ impl<'gc> Executor<'gc> {
                     } else if let Err(err) =
                         thread.resume(ctx, Variadic(top_state.stack.drain(bottom..)))
                     {
-                        top_state.frames.push(Frame::Error(err.into()));
+                        top_state.frames.push(Frame::Error(resume_error(ctx, err)));
                     } else {
                         // Tail call the thread resume if we can.
                         if top_state.frames.is_empty() {
@@ -310,6 +313,8 @@ impl<'gc> Executor<'gc> {
                         thread_stack.push(thread);
                     }
                 }
+
+                top_state.call_finalizer(ctx);
 
                 let has_memory = match top_state.frames.last() {
                     // Errors must always be handled, as that is what releases memory.
@@ -417,6 +422,7 @@ impl<'gc> Executor<'gc> {
                                     );
                                 }
                                 Err(err) => {
+                                    let err = callback_error(ctx, top_state.frames.last(), err);
                                     top_state.stack.truncate(bottom);
                                     top_state.frames.push(Frame::Error(err))
                                 }
@@ -528,6 +534,7 @@ impl<'gc> Executor<'gc> {
                                     );
                                 }
                                 Err(error) => {
+                                    let error = callback_error(ctx, top_state.frames.last(), error);
                                     top_state.stack.truncate(bottom);
                                     top_state.frames.push(Frame::Error(error));
                                 }
@@ -555,7 +562,10 @@ impl<'gc> Executor<'gc> {
                                         _ if is_memory_error => {
                                             top_state.frames.push(Frame::Error(ctx.memory_error()))
                                         }
-                                        _ => top_state.frames.push(Frame::Error(err.into())),
+                                        _ => {
+                                            let err = vm_error(ctx, top_state.frames.last(), err);
+                                            top_state.frames.push(Frame::Error(err));
+                                        }
                                     }
                                 }
                                 Ok(instructions_run) => {
@@ -569,10 +579,8 @@ impl<'gc> Executor<'gc> {
                                 .pop()
                                 .expect("normal thread must have frame above error")
                             {
-                                Frame::Lua { bottom, .. } => {
-                                    top_state.close_upvalues(&ctx, bottom);
-                                    top_state.stack.truncate(bottom);
-                                    top_state.frames.push(Frame::Error(err));
+                                frame @ Frame::Lua { .. } => {
+                                    top_state.unwind_lua_frame(ctx, frame, err);
                                 }
                                 Frame::Sequence {
                                     bottom,
@@ -698,6 +706,16 @@ impl<'gc> Executor<'gc> {
     }
 }
 
+/// The error if a coroutine can't be resumed, with the same message as in PUC-Rio Lua.
+fn resume_error<'gc>(ctx: Context<'gc>, err: BadThreadMode) -> Error<'gc> {
+    let message: &'static str = if err.found == ThreadMode::Stopped {
+        "cannot resume dead coroutine"
+    } else {
+        "cannot resume non-suspended coroutine"
+    };
+    Value::String(ctx.intern_static(message.as_bytes())).into()
+}
+
 /// Execution state passed to callbacks when they are run by an `Executor`.
 pub struct Execution<'gc, 'a> {
     executor: Executor<'gc>,
@@ -746,22 +764,30 @@ impl<'gc, 'a> Execution<'gc, 'a> {
         };
 
         let proto = closure.prototype();
-        // The previously executed instruction for a callback should be the Call opcode.
-        let call_opcode = *pc - 1;
-
         Some(UpperLuaFrame {
             chunk_name: proto.chunk_name,
             current_function: proto.reference,
-            current_line: match proto
-                .opcode_line_numbers
-                .binary_search_by_key(&call_opcode, |line| line.opcode as usize)
-            {
-                Ok(i) => proto.opcode_line_numbers[i].line_number,
-                // There are no line numbers if they have been stripped from precompiled bytecode.
-                Err(0) => LineNumber(0),
-                Err(i) => proto.opcode_line_numbers[i - 1].line_number,
-            },
+            // The previously executed instruction for a callback should be the Call opcode. There are no
+            // line numbers if they have been stripped from precompiled bytecode.
+            current_line: line_number(&proto, *pc - 1).unwrap_or(LineNumber(0)),
         })
+    }
+
+    /// Add the position in the source code to an error message, like `error` does. Other values are not
+    /// changed.
+    ///
+    /// Level 1 is the function that has called this callback, level 2 is the one that called that function,
+    /// and so on. Nothing is added if this is not a Lua function.
+    pub fn error_with_position(
+        &self,
+        ctx: Context<'gc>,
+        error: Value<'gc>,
+        level: usize,
+    ) -> Error<'gc> {
+        let frame = level
+            .checked_sub(1)
+            .and_then(|i| self.upper_frames.iter().rev().nth(i));
+        add_position(ctx, frame, error)
     }
 }
 

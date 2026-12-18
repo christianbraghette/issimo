@@ -114,6 +114,27 @@ pub fn debug_utf8_lossy(input: &[u8]) -> impl fmt::Debug + '_ {
     StringDebug(input)
 }
 
+/// Encode a value of up to 31 bits, which is what PUC-Rio Lua supports. Only values that are larger than any
+/// `char` need more than four bytes.
+pub fn encode_utf8(mut value: u32, buffer: &mut [u8; 6]) -> &[u8] {
+    if value < 0x80 {
+        buffer[5] = value as u8;
+        return &buffer[5..];
+    }
+    let mut start = buffer.len();
+    // The largest value that fits in the first byte
+    let mut first_max = 0x3f;
+    while value > first_max {
+        start -= 1;
+        buffer[start] = 0x80 | (value & 0x3f) as u8;
+        value >>= 6;
+        first_max >>= 1;
+    }
+    start -= 1;
+    buffer[start] = ((!first_max << 1) | value) as u8;
+    &buffer[start..]
+}
+
 pub fn read_integer(s: &[u8]) -> Option<Integer> {
     read_hex_integer(s).or_else(|| read_dec_integer(s))
 }
@@ -163,6 +184,12 @@ pub fn read_float(s: &[u8]) -> Option<Number> {
 }
 
 pub fn read_dec_float(s: &[u8]) -> Option<Number> {
+    // Rust also accepts "inf", "infinity", and "nan".
+    if s.iter()
+        .any(|c| c.is_ascii_alphabetic() && !matches!(c, b'e' | b'E'))
+    {
+        return None;
+    }
     let s = str::from_utf8(s).ok()?;
     str::parse(s).ok()
 }

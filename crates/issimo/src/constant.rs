@@ -92,25 +92,37 @@ impl<S: AsRef<[u8]>> Constant<S> {
 
     // Mathematical operators
 
+    /// Do an operation on integers if both operands are integers (or strings that contain one), and on
+    /// numbers otherwise.
+    #[inline]
+    fn arithmetic(
+        &self,
+        rhs: &Self,
+        integer_op: impl FnOnce(Integer, Integer) -> Option<Integer>,
+        number_op: impl FnOnce(Number, Number) -> Number,
+    ) -> Option<Self> {
+        match (self, rhs) {
+            (&Self::Integer(a), &Self::Integer(b)) => integer_op(a, b).map(Self::Integer),
+            (&Self::Number(a), &Self::Number(b)) => Some(Self::Number(number_op(a, b))),
+            (&Self::Integer(a), &Self::Number(b)) => Some(Self::Number(number_op(a as Number, b))),
+            (&Self::Number(a), &Self::Integer(b)) => Some(Self::Number(number_op(a, b as Number))),
+            _ => match (self.to_numeric()?, rhs.to_numeric()?) {
+                (Self::Integer(a), Self::Integer(b)) => integer_op(a, b).map(Self::Integer),
+                (a, b) => Some(Self::Number(number_op(a.to_number()?, b.to_number()?))),
+            },
+        }
+    }
+
     pub fn add(&self, rhs: &Self) -> Option<Self> {
-        Some(match (self, rhs) {
-            (&Self::Integer(a), &Self::Integer(b)) => Self::Integer(a.wrapping_add(b)),
-            (a, b) => Self::Number(a.to_number()? + b.to_number()?),
-        })
+        self.arithmetic(rhs, |a, b| Some(a.wrapping_add(b)), |a, b| a + b)
     }
 
     pub fn subtract(&self, rhs: &Self) -> Option<Self> {
-        Some(match (self, rhs) {
-            (&Self::Integer(a), &Self::Integer(b)) => Self::Integer(a.wrapping_sub(b)),
-            (a, b) => Self::Number(a.to_number()? - b.to_number()?),
-        })
+        self.arithmetic(rhs, |a, b| Some(a.wrapping_sub(b)), |a, b| a - b)
     }
 
     pub fn multiply(&self, rhs: &Self) -> Option<Self> {
-        Some(match (self, rhs) {
-            (&Self::Integer(a), &Self::Integer(b)) => Self::Integer(a.wrapping_mul(b)),
-            (a, b) => Self::Number(a.to_number()? * b.to_number()?),
-        })
+        self.arithmetic(rhs, |a, b| Some(a.wrapping_mul(b)), |a, b| a * b)
     }
 
     /// This operation always returns a Number, even when called with Integer arguments.
@@ -121,24 +133,13 @@ impl<S: AsRef<[u8]>> Constant<S> {
     /// This operation returns an Integer only if both arguments are Integers. Rounding is towards
     /// negative infinity.
     pub fn floor_divide(&self, rhs: &Self) -> Option<Self> {
-        match (self, rhs) {
-            (&Self::Integer(a), &Self::Integer(b)) => {
-                num::integer_floor_div(a, b).map(Self::Integer)
-            }
-            (a, b) => Some(Self::Number(num::floor(a.to_number()? / b.to_number()?))),
-        }
+        self.arithmetic(rhs, num::integer_floor_div, |a, b| num::floor(a / b))
     }
 
     /// Computes the Lua modulus (`%`) operator. This is unlike Rust's `%` operator which computes
     /// the remainder.
     pub fn modulo(&self, rhs: &Self) -> Option<Self> {
-        match (self, rhs) {
-            (&Self::Integer(a), &Self::Integer(b)) => num::integer_modulo(a, b).map(Self::Integer),
-            (a, b) => Some(Self::Number(num::number_modulo(
-                a.to_number()?,
-                b.to_number()?,
-            ))),
-        }
+        self.arithmetic(rhs, num::integer_modulo, num::number_modulo)
     }
 
     /// This operation always returns a Number, even when called with Integer arguments.
@@ -147,10 +148,10 @@ impl<S: AsRef<[u8]>> Constant<S> {
     }
 
     pub fn negate(&self) -> Option<Self> {
-        match self {
-            &Self::Integer(a) => Some(Self::Integer(a.wrapping_neg())),
-            &Self::Number(a) => Some(Self::Number(-a)),
-            s => s.to_number().map(|x| Self::Number(-x)),
+        match self.to_numeric()? {
+            Self::Integer(a) => Some(Self::Integer(a.wrapping_neg())),
+            Self::Number(a) => Some(Self::Number(-a)),
+            _ => None,
         }
     }
 
@@ -172,25 +173,20 @@ impl<S: AsRef<[u8]>> Constant<S> {
         Some(Self::Integer(self.to_integer()? ^ rhs.to_integer()?))
     }
 
+    /// A negative number of bits shifts to the right.
     pub fn shift_left(&self, rhs: &Self) -> Option<Self> {
-        let rhs = rhs.to_integer()?;
-        if rhs < 0 {
-            return None;
-        }
-        let rhs = rhs.try_into().ok().unwrap_or(u32::MAX);
-        Some(Self::Integer(
-            self.to_integer()?.checked_shl(rhs).unwrap_or(0),
-        ))
+        Some(Self::Integer(shift_left(
+            self.to_integer()?,
+            rhs.to_integer()?,
+        )))
     }
 
+    /// A negative number of bits shifts to the left.
     pub fn shift_right(&self, rhs: &Self) -> Option<Self> {
-        let rhs = rhs.to_integer()?;
-        if rhs < 0 {
-            return None;
-        }
-        let lhs = self.to_integer()? as Unsigned;
-        let rhs = rhs.try_into().ok().unwrap_or(u32::MAX);
-        Some(Self::Integer(lhs.checked_shr(rhs).unwrap_or(0) as Integer))
+        Some(Self::Integer(shift_left(
+            self.to_integer()?,
+            rhs.to_integer()?.wrapping_neg(),
+        )))
     }
 
     // Comparison operators
@@ -237,6 +233,16 @@ impl<S: AsRef<[u8]>> Constant<S> {
             _ => return None,
         })
     }
+}
+
+fn shift_left(value: Integer, bits: Integer) -> Integer {
+    let value = value as Unsigned;
+    let shifted = if bits >= 0 {
+        value.checked_shl(bits.unsigned_abs())
+    } else {
+        value.checked_shr(bits.unsigned_abs())
+    };
+    shifted.unwrap_or(0) as Integer
 }
 
 impl<S: AsRef<[u8]>> PartialEq for Constant<S> {

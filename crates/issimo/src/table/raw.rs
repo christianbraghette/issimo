@@ -1,6 +1,6 @@
 use core::{fmt, mem};
 
-use issimo_gc::{metrics::MemoryError, Collect, Gc, GcVec, Mutation};
+use issimo_gc::{metrics::MemoryError, Collect, Collection, Finalization, Gc, GcVec, Mutation};
 use thiserror::Error;
 
 use crate::{
@@ -10,16 +10,16 @@ use crate::{
 
 #[derive(Debug, Copy, Clone, Error)]
 pub enum InvalidTableKey {
-    #[error("table key is NaN")]
+    #[error("table index is NaN")]
     IsNaN,
-    #[error("table key is Nil")]
+    #[error("table index is nil")]
     IsNil,
 }
 
 /// An error from setting a value in a table, in which case the table has not been modified.
 #[derive(Debug, Copy, Clone, Error)]
 pub enum TableError {
-    #[error("invalid table key")]
+    #[error("{0}")]
     InvalidKey(#[from] InvalidTableKey),
     #[error("not enough memory")]
     OutOfMemory(#[from] MemoryError),
@@ -72,13 +72,40 @@ pub enum NextValue<'gc> {
 /// when the map is completely full, so there is no need for any free space.
 ///
 /// Unlike in PUC-Rio Lua the number of nodes does not have to be a power of two.
-#[derive(Collect)]
-#[collect(no_drop)]
 pub struct RawTable<'gc> {
     array: GcVec<'gc, Value<'gc>>,
     nodes: GcVec<'gc, Node<'gc>>,
     /// All nodes at or after this index have been used at least once since the last rehash.
     last_free: usize,
+    weak: WeakMode,
+    // These belong to `Table`, but do not need any additional memory here.
+    /// Whether this is in the list of weak tables, it is never removed from it.
+    pub(crate) is_weak_registered: bool,
+    /// Whether the `__gc` metamethod has to be called for this table.
+    pub(crate) is_finalizer_registered: bool,
+}
+
+/// Which references of a table do not keep their objects alive.
+#[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
+pub(crate) struct WeakMode {
+    /// A value is only kept alive as long as its key is also reachable in some other way.
+    pub keys: bool,
+    pub values: bool,
+}
+
+// SAFETY: Everything is traced, except for some entries of weak tables. A table can only become weak by
+// calling `set_weak_mode`, which requires that it is registered in `Finalizers`. Entries that have not been
+// traced are then either removed or resurrected before any object is freed.
+unsafe impl<'gc> Collect for RawTable<'gc> {
+    #[inline]
+    fn trace(&self, cc: &Collection) {
+        if self.weak == WeakMode::default() {
+            self.array.trace(cc);
+            self.nodes.trace(cc);
+        } else {
+            self.trace_weak(cc);
+        }
+    }
 }
 
 #[derive(Copy, Clone, Collect)]
@@ -136,6 +163,87 @@ impl<'gc> RawTable<'gc> {
             array: GcVec::new(),
             nodes: GcVec::new(),
             last_free: 0,
+            weak: WeakMode::default(),
+            is_weak_registered: false,
+            is_finalizer_registered: false,
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Tables with any weak references must be registered in [`Finalizers`](crate::finalizers::Finalizers).
+    pub(crate) unsafe fn set_weak_mode(&mut self, weak: WeakMode) {
+        self.weak = weak;
+    }
+
+    #[cold]
+    fn trace_weak(&self, cc: &Collection) {
+        self.array.trace_buffer(cc);
+        self.nodes.trace_buffer(cc);
+
+        // Strings are values and not objects, so they are never removed.
+        let trace_value = |value: &Value<'gc>| {
+            if !self.weak.values || matches!(value, Value::String(_)) {
+                value.trace(cc);
+            }
+        };
+        for value in self.array.iter() {
+            trace_value(value);
+        }
+        for node in self.nodes.iter() {
+            // Other keys are not used anymore, and do not contain any pointer.
+            if let Some((key, value)) = node.entry() {
+                let is_weak_key = self.weak.keys && key.is_object();
+                if !is_weak_key {
+                    key.trace(cc);
+                    trace_value(&value);
+                }
+                // Otherwise `mark_ephemerons` does this if the key is alive.
+                else if matches!(value, Value::String(_)) {
+                    value.trace(cc);
+                }
+            }
+        }
+    }
+
+    /// Keep all values alive if their weak keys are alive. Returns true if there were any, so there may be
+    /// more of them after marking everything that they refer to.
+    pub(crate) fn mark_ephemerons(&self, fc: &Finalization<'gc>) -> bool {
+        let mut resurrected = false;
+        if self.weak.keys && !self.weak.values {
+            for (key, value) in self.nodes.iter().filter_map(|n| n.entry()) {
+                if !key.to_value().is_dead(fc) {
+                    resurrected |= value.resurrect(fc);
+                }
+            }
+        }
+        resurrected
+    }
+
+    /// Returns true if this weak table has any entry with a dead value, or with a dead key if `keys` is set.
+    pub(crate) fn has_dead(&self, fc: &Finalization<'gc>, keys: bool) -> bool {
+        self.array.iter().any(|v| v.is_dead(fc))
+            || self
+                .nodes
+                .iter()
+                .filter_map(|n| n.entry())
+                .any(|(k, v)| is_dead_entry(fc, k, v, keys))
+    }
+
+    /// Remove all entries with dead objects, as in `has_dead`.
+    pub(crate) fn remove_dead(&mut self, fc: &Finalization<'gc>, keys: bool) {
+        for value in self.array.iter_mut() {
+            if value.is_dead(fc) {
+                *value = Value::Nil;
+            }
+        }
+        for node in self.nodes.iter_mut() {
+            if let Some((key, value)) = node.entry() {
+                if is_dead_entry(fc, key, value, keys) {
+                    node.value = Value::Nil;
+                    node.key = key.kill();
+                }
+            }
         }
     }
 
@@ -459,6 +567,7 @@ impl<'gc> RawTable<'gc> {
         for node in self.nodes.iter_mut() {
             if let Some(i) = node.entry().and_then(|(key, _)| key.to_array_index()) {
                 if let Some(v) = self.array.get_mut(i) {
+                    // The key is an integer, so it does not have to be killed.
                     *v = mem::take(&mut node.value);
                     moved = true;
                 }
@@ -599,6 +708,15 @@ impl<'gc> RawTable<'gc> {
     }
 }
 
+fn is_dead_entry<'gc>(
+    fc: &Finalization<'gc>,
+    key: CanonicalKey<'gc>,
+    value: Value<'gc>,
+    keys: bool,
+) -> bool {
+    value.is_dead(fc) || (keys && key.to_value().is_dead(fc))
+}
+
 #[derive(Debug, Copy, Clone, Collect)]
 #[collect(no_drop)]
 enum CanonicalKey<'gc> {
@@ -662,6 +780,11 @@ impl<'gc> CanonicalKey<'gc> {
             CanonicalKey::Integer(i) => to_array_index(Value::Integer(i)),
             _ => None,
         }
+    }
+
+    /// Whether this can be a weak key, strings are values and not objects.
+    fn is_object(self) -> bool {
+        self.id().is_some() && !matches!(self, CanonicalKey::String(_))
     }
 
     /// The identity of keys which are pointers to a GC object.

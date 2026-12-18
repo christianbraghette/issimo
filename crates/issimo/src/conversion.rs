@@ -209,10 +209,7 @@ impl<'gc, T: FromValue<'gc>> FromValue<'gc> for Vec<T> {
                 .map(|i| table.get(ctx, i))
                 .collect()
         } else {
-            Err(TypeError {
-                expected: "sequence",
-                found: value.type_name(),
-            })
+            Err(TypeError::new("sequence", value.type_name()))
         }
     }
 }
@@ -226,10 +223,7 @@ impl<'gc, T: FromValue<'gc>, const N: usize> FromValue<'gc> for [T; N] {
             }
             Ok(res.map(|r| r.unwrap()))
         } else {
-            Err(TypeError {
-                expected: "sequence",
-                found: value.type_name(),
-            })
+            Err(TypeError::new("sequence", value.type_name()))
         }
     }
 }
@@ -247,15 +241,13 @@ macro_rules! impl_int_from {
                         if let Ok(i) = <$i>::try_from(i) {
                             Ok(i)
                         } else {
-                            Err(TypeError {
-                                expected: stringify!($i),
-                                found: "integer out of range",
-                            })
+                            Err(TypeError::new("", "value out of range"))
                         }
                     } else {
-                        Err(TypeError {
-                            expected: stringify!($i),
-                            found: value.type_name(),
+                        Err(if value.to_number().is_some() {
+                            TypeError::new("", "number has no integer representation")
+                        } else {
+                            TypeError::new("number", value.type_name())
                         })
                     }
                 }
@@ -276,10 +268,7 @@ macro_rules! impl_float_from {
                     if let Some(n) = value.to_number() {
                         Ok(n as $f)
                     } else {
-                        Err(TypeError {
-                            expected: stringify!($f),
-                            found: value.type_name(),
-                        })
+                        Err(TypeError::new("number", value.type_name()))
                     }
                 }
             }
@@ -289,7 +278,7 @@ macro_rules! impl_float_from {
 impl_float_from!(f32, f64);
 
 macro_rules! impl_from {
-    ($([$e:ident $t:ty]),* $(,)?) => {
+    ($([$e:ident $t:ty, $name:literal]),* $(,)?) => {
         $(
             impl<'gc> FromValue<'gc> for $t {
                 fn from_value(
@@ -299,10 +288,7 @@ macro_rules! impl_from {
                     match value {
                         Value::$e(a) => Ok(a),
                         _ => {
-                            Err(TypeError {
-                                expected: stringify!($e),
-                                found: value.type_name(),
-                            })
+                            Err(TypeError::new($name, value.type_name()))
                         }
                     }
                 }
@@ -311,25 +297,19 @@ macro_rules! impl_from {
     };
 }
 impl_from! {
-    [Boolean bool],
-    [Table Table<'gc>],
-    [Function Function<'gc>],
-    [Thread Thread<'gc>],
-    [UserData UserData<'gc>],
+    [Boolean bool, "boolean"],
+    [Table Table<'gc>, "table"],
+    [Function Function<'gc>, "function"],
+    [Thread Thread<'gc>, "coroutine"],
+    [UserData UserData<'gc>, "userdata"],
 }
 
 impl<'gc> FromValue<'gc> for Closure<'gc> {
     fn from_value(_: Context<'gc>, value: Value<'gc>) -> Result<Self, TypeError> {
         match value {
             Value::Function(Function::Closure(c)) => Ok(c),
-            Value::Function(Function::Callback(_)) => Err(TypeError {
-                expected: "Closure",
-                found: "Callback",
-            }),
-            _ => Err(TypeError {
-                expected: "Closure",
-                found: value.type_name(),
-            }),
+            Value::Function(Function::Callback(_)) => Err(TypeError::new("Closure", "Callback")),
+            _ => Err(TypeError::new("function", value.type_name())),
         }
     }
 }
@@ -338,34 +318,26 @@ impl<'gc> FromValue<'gc> for Callback<'gc> {
     fn from_value(_: Context<'gc>, value: Value<'gc>) -> Result<Self, TypeError> {
         match value {
             Value::Function(Function::Callback(c)) => Ok(c),
-            Value::Function(Function::Closure(_)) => Err(TypeError {
-                expected: "Callback",
-                found: "Closure",
-            }),
-            _ => Err(TypeError {
-                expected: "Callback",
-                found: value.type_name(),
-            }),
+            Value::Function(Function::Closure(_)) => Err(TypeError::new("Callback", "Closure")),
+            _ => Err(TypeError::new("function", value.type_name())),
         }
     }
 }
 
 impl<'gc> FromValue<'gc> for String<'gc> {
     fn from_value(ctx: Context<'gc>, value: Value<'gc>) -> Result<Self, TypeError> {
-        value.into_string(ctx).ok_or_else(|| TypeError {
-            expected: "string",
-            found: value.type_name(),
-        })
+        value
+            .into_string(ctx)
+            .ok_or_else(|| TypeError::new("string", value.type_name()))
     }
 }
 
 impl<'gc> FromValue<'gc> for StdString {
     fn from_value(ctx: Context<'gc>, value: Value<'gc>) -> Result<Self, TypeError> {
         let str = String::from_value(ctx, value)?;
-        let str = str.to_str().map_err(|_| TypeError {
-            expected: "UTF-8 String",
-            found: "non-UTF-8 String",
-        })?;
+        let str = str
+            .to_str()
+            .map_err(|_| TypeError::new("UTF-8 String", "non-UTF-8 String"))?;
         Ok(str.to_owned())
     }
 }
@@ -392,7 +364,13 @@ impl<'gc, T: FromValue<'gc>> FromMultiValue<'gc> for T {
         ctx: Context<'gc>,
         mut values: impl Iterator<Item = Value<'gc>>,
     ) -> Result<Self, TypeError> {
-        T::from_value(ctx, values.next().unwrap_or(Value::Nil))
+        let value = values.next();
+        T::from_value(ctx, value.unwrap_or(Value::Nil)).map_err(|mut err| {
+            if value.is_none() {
+                err.found = "no value";
+            }
+            err.with_argument(1)
+        })
     }
 }
 
@@ -545,11 +523,17 @@ macro_rules! impl_tuple {
             #[allow(unused_variables)]
             #[allow(unused_mut)]
             #[allow(non_snake_case)]
+            #[allow(unused_assignments)]
             fn from_multi_value(
                 ctx: Context<'gc>,
                 mut values: impl Iterator<Item = Value<'gc>>,
             ) -> Result<Self, TypeError> {
-                $(let $name = FromMultiValue::from_multi_value(ctx, &mut values)?;)*
+                let mut index = 0;
+                $(
+                    let $name = FromMultiValue::from_multi_value(ctx, &mut values)
+                        .map_err(|err: TypeError| err.with_argument(err.argument.max(1) + index))?;
+                    index += 1;
+                )*
                 Ok(($($name,)*))
             }
         }

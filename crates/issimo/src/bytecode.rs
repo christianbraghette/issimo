@@ -19,15 +19,20 @@
 //! Everything is made of little endian 32-bit words, without any gaps or unused parts:
 //!
 //! - The header: magic number, [`VERSION`], total number of words, CRC-32 of all other words, number of
-//!   strings, number of functions, index of the string with the name of the chunk, and total length of all
-//!   strings in bytes.
+//!   strings, number of functions, index of the string with the name of the chunk, total length of all
+//!   strings in bytes, and the length of all functions in words.
 //! - The length of every string, followed by their contents. Only the end of the last one is padded.
 //! - The functions. Every function comes after all of the functions that it contains, so the last one is
 //!   the main function. Each one of them has:
-//!   - Nine words: type of function, index of the name, line number, parameters and stack size, and the
-//!     length of every one of the following lists.
+//!   - Ten words: type of function, index of the name, line number, parameters and stack size, the
+//!     length of every one of the following lists, and the index of the names in the last section.
 //!   - The constants (a type and a value), [opcodes](OpCode), line numbers ([`OpCodeLine`]), upvalues, and
 //!     the indexes of inner functions.
+//! - The names of variables, if they have not been stripped. These are only used by error messages, and are
+//!   never copied to RAM. There is a zero, the number of strings and their total length in bytes, and the
+//!   strings as above. After that, there are the names of every function: the number of upvalues and local
+//!   variables, the index of the name of every upvalue, and three words for every local variable: the index
+//!   of its name and its register (in the highest byte), and the first and last opcode where it exists.
 
 use alloc::vec::Vec;
 use core::{mem, slice};
@@ -36,7 +41,7 @@ use issimo_gc::{metrics::MemoryError, Gc, GcVec};
 use thiserror::Error;
 
 use crate::{
-    closure::ProtoSlice,
+    closure::{ProtoSlice, VariableNames},
     opcode::{OpCode, Operation, RCIndex},
     types::{
         FunctionRef, LineNumber, OpCodeLine, RegisterIndex, UpValueDescriptor, UpValueIndex,
@@ -49,12 +54,12 @@ use crate::{
 compile_error!("bytecode can only be used on little endian systems");
 
 /// The version of the bytecode format, only bytecode with the same version can be loaded.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 3;
 
 const MAGIC: u32 = u32::from_le_bytes(*b"\x1bpLc");
-const HEADER_WORDS: usize = 8;
+const HEADER_WORDS: usize = 9;
 const CRC_WORD: usize = 3;
-const FUNCTION_WORDS: usize = 9;
+const FUNCTION_WORDS: usize = 10;
 
 const FUNCTION_CHUNK: u32 = 0;
 const FUNCTION_EXPRESSION: u32 = 1;
@@ -117,6 +122,7 @@ pub struct Bytecode<'a> {
     string_bytes: u32,
     function_count: usize,
     functions: &'a [u32],
+    names: &'a [u32],
     size: usize,
 }
 
@@ -170,7 +176,7 @@ impl<'a> Bytecode<'a> {
         if let Some(&version) = words.get(1).filter(|&&version| version != VERSION) {
             return Err(BytecodeError::BadVersion(version));
         }
-        let &[_, _, total, _, string_count, function_count, chunk_name, string_bytes] =
+        let &[_, _, total, _, string_count, function_count, chunk_name, string_bytes, function_words] =
             Reader(words).array::<HEADER_WORDS>()?;
         let words = words
             .get(..total as usize)
@@ -185,7 +191,8 @@ impl<'a> Bytecode<'a> {
             strings: Strings { lengths, contents },
             string_bytes,
             function_count: function_count as usize,
-            functions: reader.0,
+            functions: reader.take(function_words as usize)?,
+            names: reader.0,
             size: mem::size_of_val(words),
         };
         Ok((bytecode, words))
@@ -282,6 +289,14 @@ impl Bytecode<'static> {
                 opcode_line_numbers: ProtoSlice::Static(function.lines),
                 upvalues: try_gc_vec(ctx, upvalues)?,
                 prototypes: try_gc_vec(ctx, inner)?,
+                names: if function.names == 0 {
+                    VariableNames::None
+                } else {
+                    VariableNames::Static(StaticNames {
+                        section: self.names,
+                        index: function.names,
+                    })
+                },
             };
             if reader.0.is_empty() {
                 return Ok(prototype);
@@ -310,6 +325,57 @@ fn try_gc_vec<'gc, T: Copy>(
         }
     }
     Ok(vec)
+}
+
+/// The names of the variables of a function. Nothing in here has to be valid, as this does not change what
+/// the code does. Everything that is wrong is the same as a missing name.
+#[derive(Debug, Copy, Clone)]
+pub struct StaticNames {
+    section: &'static [u32],
+    index: u32,
+}
+
+impl StaticNames {
+    fn string(&self, index: u32) -> Option<&'static [u8]> {
+        let &[_, count, bytes, ref rest @ ..] = self.section else {
+            return None;
+        };
+        let (lengths, rest) = rest.split_at_checked(count as usize)?;
+        let contents = as_bytes(rest).get(..bytes as usize)?;
+        let mut start = 0usize;
+        for (i, &len) in lengths.iter().enumerate() {
+            let end = start.checked_add(len as usize)?;
+            if i == index as usize {
+                return contents.get(start..end);
+            }
+            start = end;
+        }
+        None
+    }
+
+    /// The words for upvalues and for local variables
+    fn parts(&self) -> Option<(&'static [u32], &'static [u32])> {
+        let &[upvalues, locals, ref rest @ ..] = self.section.get(self.index as usize..)? else {
+            return None;
+        };
+        let (upvalues, rest) = rest.split_at_checked(upvalues as usize)?;
+        Some((upvalues, rest.get(..(locals as usize).checked_mul(3)?)?))
+    }
+
+    pub(crate) fn upvalue(&self, index: UpValueIndex) -> Option<&'static [u8]> {
+        let (upvalues, _) = self.parts()?;
+        self.string(*upvalues.get(index.0 as usize)?)
+    }
+
+    pub(crate) fn local(&self, register: RegisterIndex, opcode: usize) -> Option<&'static [u8]> {
+        let (_, locals) = self.parts()?;
+        let word = locals.rchunks_exact(3).find_map(|local| {
+            let is_active = local[0] >> 24 == register.0 as u32
+                && (local[1] as usize..local[2] as usize).contains(&opcode);
+            is_active.then_some(local[0])
+        })?;
+        self.string(word & 0xff_ffff)
+    }
 }
 
 struct Reader<'a>(&'a [u32]);
@@ -426,11 +492,12 @@ struct Function<'a> {
     lines: &'a [OpCodeLine],
     upvalues: &'a [u32],
     functions: &'a [u32],
+    names: u32,
 }
 
 impl<'a> Function<'a> {
     fn read(reader: &mut Reader<'a>) -> Result<Self, BytecodeError> {
-        let &[kind, name, line, params, constants, opcodes, lines, upvalues, functions] =
+        let &[kind, name, line, params, constants, opcodes, lines, upvalues, functions, names] =
             reader.array::<FUNCTION_WORDS>()?;
         let [fixed_params, has_varargs, stack_low, stack_high] = params.to_le_bytes();
         Ok(Self {
@@ -445,6 +512,7 @@ impl<'a> Function<'a> {
             lines: as_lines(reader.pairs(lines as usize)?),
             upvalues: reader.take(upvalues as usize)?,
             functions: reader.take(functions as usize)?,
+            names,
         })
     }
 
@@ -670,23 +738,26 @@ impl<'a> Function<'a> {
                 )?;
             }
             Operation::NumericForPrep { base, jump } => {
-                registers(base, 3)?;
+                registers(base, 4)?;
                 target(jump)?;
-                has_next = false;
             }
             Operation::NumericForLoop { base, jump } => {
                 registers(base, 4)?;
                 target(jump)?;
             }
+            Operation::MarkClose { value, name } => {
+                register(value)?;
+                constant(name.0 as usize)?;
+            }
             Operation::GenericForCall { base, var_count } => {
-                registers(base, 3)?;
+                registers(base, 4)?;
                 check(
                     VarCount::try_constant(var_count).is_some(),
                     "too many variables",
                 )?;
             }
             Operation::GenericForLoop { base, jump } => {
-                registers(base, 2)?;
+                registers(base, 3)?;
                 target(jump)?;
             }
             Operation::Method { base, table, key } => {
@@ -791,7 +862,7 @@ mod write {
     pub struct CompileOptions<'a> {
         /// The name of the script.
         pub name: &'a str,
-        /// Don't include line numbers. This makes the bytecode smaller, but it does not change how much RAM
+        /// Don't include line numbers and the names of local variables. This makes the bytecode smaller, but it does not change how much RAM
         /// is required.
         pub strip: bool,
         /// See [`Lua::set_max_nesting`](crate::Lua::set_max_nesting). This only depends on the native stack
@@ -840,7 +911,28 @@ mod write {
         let mut words = vec![0; HEADER_WORDS];
         words.extend(&writer.lengths);
         words.extend(contents);
+        if !strip {
+            // The position of the names is only known now
+            let start = 3 + writer.names.lengths.len() + writer.names.contents.len().div_ceil(4);
+            for &position in &writer.name_positions {
+                writer.functions[position] += start as u32;
+            }
+        }
         words.extend(&writer.functions);
+        if !strip {
+            let names = &mut writer.names;
+            let names_bytes = names.contents.len() as u32;
+            names
+                .contents
+                .resize((names_bytes as usize).next_multiple_of(4), 0);
+            words.extend([0, names.lengths.len() as u32, names_bytes]);
+            words.extend(&names.lengths);
+            words.extend(
+                (names.contents.chunks_exact(4))
+                    .map(|word| u32::from_le_bytes(word.try_into().unwrap())),
+            );
+            words.extend(&names.functions);
+        }
         let total = u32::try_from(words.len()).expect("bytecode is too large");
         words[..HEADER_WORDS].copy_from_slice(&[
             MAGIC,
@@ -851,6 +943,7 @@ mod write {
             writer.function_count,
             chunk_name,
             string_bytes as u32,
+            writer.functions.len() as u32,
         ]);
         words[CRC_WORD] = checksum(&words);
         words.iter().flat_map(|word| word.to_le_bytes()).collect()
@@ -869,6 +962,32 @@ mod write {
         contents: Vec<u8>,
         function_count: u32,
         functions: Vec<u32>,
+        /// Uses the same format for strings
+        names: Names,
+        /// All indexes in `functions` that contain a position in `names.functions`
+        name_positions: Vec<usize>,
+    }
+
+    #[derive(Default)]
+    struct Names {
+        strings: HashMap<Rc<[u8]>, u32>,
+        lengths: Vec<u32>,
+        contents: Vec<u8>,
+        functions: Vec<u32>,
+    }
+
+    impl Names {
+        fn string(&mut self, s: &[u8]) -> u32 {
+            if let Some(&index) = self.strings.get(s) {
+                return index;
+            }
+            let index = self.lengths.len() as u32;
+            assert!(index < 1 << 24, "too many names");
+            self.strings.insert(s.into(), index);
+            self.lengths.push(s.len() as u32);
+            self.contents.extend(s);
+            index
+        }
     }
 
     impl Writer {
@@ -925,7 +1044,29 @@ mod write {
                 lines.len() as u32,
                 prototype.upvalues.len() as u32,
                 inner.len() as u32,
+                self.names.functions.len() as u32,
             ]);
+            if strip {
+                *self.functions.last_mut().unwrap() = 0;
+            } else {
+                self.name_positions.push(self.functions.len() - 1);
+                self.names.functions.extend([
+                    prototype.upvalue_names.len() as u32,
+                    prototype.locals.len() as u32,
+                ]);
+                for name in &prototype.upvalue_names {
+                    let name = self.names.string(name.as_ref());
+                    self.names.functions.push(name);
+                }
+                for local in &prototype.locals {
+                    let name = self.names.string(local.name.as_ref());
+                    self.names.functions.extend([
+                        name | (local.register.0 as u32) << 24,
+                        local.start,
+                        local.end,
+                    ]);
+                }
+            }
             for constant in &prototype.constants {
                 let constant = match constant {
                     Constant::Nil => [CONSTANT_NIL, 0],

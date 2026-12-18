@@ -4,7 +4,7 @@ use core::{
     mem,
 };
 
-use issimo_gc::{lock::RefLock, Collect, Gc, Mutation};
+use issimo_gc::{lock::RefLock, metrics::MemoryError, Collect, Gc, Mutation};
 
 use crate::{Context, FromValue, Integer, IntoValue, TypeError, Value};
 
@@ -184,6 +184,18 @@ impl<'gc> Table<'gc> {
         metatable: Option<Table<'gc>>,
     ) -> Option<Table<'gc>> {
         mem::replace(&mut self.0.borrow_mut(mc).metatable, metatable)
+    }
+
+    /// Set the metatable like `setmetatable` does in Lua, which also applies its `__gc` and `__mode` fields.
+    ///
+    /// Nothing is changed if there is not enough memory.
+    pub fn set_metatable_with_fields(
+        self,
+        ctx: Context<'gc>,
+        metatable: Option<Table<'gc>>,
+    ) -> Result<Option<Table<'gc>>, MemoryError> {
+        ctx.finalizers().register_table(ctx, self, metatable)?;
+        Ok(self.set_metatable(&ctx, metatable))
     }
 }
 

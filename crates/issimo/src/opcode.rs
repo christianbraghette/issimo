@@ -115,6 +115,15 @@ pub enum Operation {
         // If set, close upvalues >= `close_upvalues`
         close_upvalues: Opt254,
     },
+    /// Call the `__close` metamethod of the value in a register when the register goes out of scope. This
+    /// is done by the same operations that close upvalues: `Jump` (if `close_upvalues` is set), and `Return`.
+    ///
+    /// Does nothing for `nil` and `false`, and fails if any other value does not have this metamethod. The
+    /// name of the variable is only used for the error message.
+    MarkClose {
+        value: RegisterIndex,
+        name: ConstantIndex16,
+    },
     /// Test the register as a boolean, if its boolean value matches `is_true`, skip the next
     /// instruction.
     Test {
@@ -135,37 +144,42 @@ pub enum Operation {
     },
     /// Used to set up for a numeric for loop:
     ///
-    /// R(base) -= R(base + 2)
-    /// pc += jump
+    /// if R(base)..R(base + 1) has no iterations then
+    ///     pc += jump
+    /// else
+    ///     R(base + 3) = R(base)
+    /// end
+    ///
+    /// Either all values are converted to floats, or R(base) and R(base + 2) are integers. In this case
+    /// R(base + 1) is replaced by the number of iterations after the first one.
     NumericForPrep {
         base: RegisterIndex,
         jump: i16,
     },
     /// Used to iterate a numeric for loop:
     ///
-    /// R(base) += R(base + 2)
-    /// if R(base) <?= R(base + 1) then
-    ///     pc += jump
+    /// if there is another iteration then
+    ///     R(base) += R(base + 2)
     ///     R(base + 3) = R(base)
+    ///     pc += jump
     /// end
-    ///
-    /// The `<?=` operator here means "less than" if the step (aka R(base + 2)) is positive, and
-    /// "greater than" if the step is negative
     NumericForLoop {
         base: RegisterIndex,
         jump: i16,
     },
     /// Used to set up for a generic for loop:
     ///
-    /// R(base + 3), ..., R(base + 2 + var_count) = R(base)(R(base + 1), R(base + 2))
+    /// R(base + 4), ..., R(base + 3 + var_count) = R(base)(R(base + 1), R(base + 2))
+    ///
+    /// R(base + 3) contains a value that is closed at the end of the loop.
     GenericForCall {
         base: RegisterIndex,
         var_count: u8,
     },
     /// Used to iterate a generic for loop:
     ///
-    /// if R(base + 1) ~= nil then
-    ///     R(base) = R(base + 1)
+    /// if R(base + 2) ~= nil then
+    ///     R(base) = R(base + 2)
     ///     pc += jump
     /// end
     GenericForLoop {
@@ -395,6 +409,7 @@ impl OpCode {
             Operation::GetUpTable { dest, table, key } => {
                 pack(0x24 | rc_flag(2, key), dest.0, table.0, rc_index(key))
             }
+            Operation::MarkClose { value, name } => wide(0x19, value.0, name.0),
             Operation::Method { base, table, key } => {
                 pack(0x28 | rc_flag(2, key), base.0, table.0, rc_index(key))
             }
@@ -542,6 +557,10 @@ impl OpCode {
             0x00 => Operation::Move {
                 dest: RegisterIndex(a),
                 source: RegisterIndex(b),
+            },
+            0x19 => Operation::MarkClose {
+                value: RegisterIndex(a),
+                name: ConstantIndex16(bc),
             },
             0x01 => Operation::LoadConstant {
                 dest: RegisterIndex(a),

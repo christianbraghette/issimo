@@ -1,6 +1,7 @@
+use alloc::format;
 use core::fmt::Write;
 
-use issimo_gc::{metrics::MemoryError, Collect};
+use issimo_gc::{metrics::MemoryError, Collect, Gc};
 use thiserror::Error;
 
 use crate::async_callback::{AsyncSequence, Locals};
@@ -25,6 +26,8 @@ pub enum MetaMethod {
     NewIndex,
     Call,
     Pairs,
+    Close,
+    Gc,
     ToString,
     Eq,
     Add,
@@ -54,6 +57,8 @@ impl MetaMethod {
             MetaMethod::NewIndex => "__newindex",
             MetaMethod::Call => "__call",
             MetaMethod::Pairs => "__pairs",
+            MetaMethod::Close => "__close",
+            MetaMethod::Gc => "__gc",
             MetaMethod::ToString => "__tostring",
             MetaMethod::Eq => "__eq",
             MetaMethod::Add => "__add",
@@ -76,37 +81,33 @@ impl MetaMethod {
         }
     }
 
-    /// Sentence-form verb of this metamethod's action
-    ///
-    /// - unary: "Could not {verb} a {type} value"
-    /// - index: "Could not {verb} a {type} value"
-    /// - binary: "Could not {verb} values of type {lhs_type} and {rhs_type}"
+    /// What this operation does with a value, as used by error messages like "attempt to index a nil
+    /// value".
     pub const fn verb(self) -> &'static str {
         match self {
-            MetaMethod::Len => "determine length of",
+            MetaMethod::Len => "get length of",
+            MetaMethod::Index | MetaMethod::NewIndex => "index",
             MetaMethod::Call => "call",
-            MetaMethod::Pairs => "get pairs of",
-            MetaMethod::ToString => "convert to string", // a bit awkward, but works
-            MetaMethod::Index => "index into",
-            MetaMethod::NewIndex => "index-assign into",
-            MetaMethod::Eq => "compare equality of",
-            MetaMethod::Add => "add",
-            MetaMethod::Sub => "subtract",
-            MetaMethod::Mul => "multiply",
-            MetaMethod::Div => "divide",
-            MetaMethod::Mod => "take modulus of",
-            MetaMethod::Pow => "exponentiate",
-            MetaMethod::Unm => "negate",
-            MetaMethod::IDiv => "flooring divide",
-            MetaMethod::BAnd => "binary and",
-            MetaMethod::BOr => "binary or",
-            MetaMethod::BXor => "binary xor",
-            MetaMethod::BNot => "binary negate",
-            MetaMethod::Shl => "left shift",
-            MetaMethod::Shr => "right shift",
+            MetaMethod::Pairs => "iterate over",
+            MetaMethod::Close => "close",
+            MetaMethod::Gc => "finalize",
+            MetaMethod::ToString => "convert to string",
             MetaMethod::Concat => "concatenate",
-            MetaMethod::Lt => "compare",
-            MetaMethod::Le => "compare",
+            MetaMethod::Eq | MetaMethod::Lt | MetaMethod::Le => "compare",
+            MetaMethod::BAnd
+            | MetaMethod::BOr
+            | MetaMethod::BXor
+            | MetaMethod::BNot
+            | MetaMethod::Shl
+            | MetaMethod::Shr => "perform bitwise operation on",
+            MetaMethod::Add
+            | MetaMethod::Sub
+            | MetaMethod::Mul
+            | MetaMethod::Div
+            | MetaMethod::Mod
+            | MetaMethod::Pow
+            | MetaMethod::Unm
+            | MetaMethod::IDiv => "perform arithmetic on",
         }
     }
 }
@@ -146,20 +147,84 @@ impl<'gc, const N: usize> From<MetaCall<'gc, N>> for MetaResult<'gc, N> {
     }
 }
 
-#[derive(Debug, Clone, Error)]
+/// The messages are the same as in PUC-Rio Lua.
+#[derive(Debug, Clone, Copy, Error)]
 pub enum MetaOperatorError {
-    #[error("could not call metamethod {}: {}", .0.name(), .1)]
-    Call(MetaMethod, #[source] MetaCallError),
-    #[error("could not {} a {} value", .0.verb(), .1)]
-    Unary(MetaMethod, &'static str),
-    #[error("could not {} values of type {} and {}", .0.verb(), .1, .2)]
-    Binary(MetaMethod, &'static str, &'static str),
-    #[error("invalid table key")]
-    IndexKeyError(#[from] InvalidTableKey),
-    #[error("concatenation result is too long")]
+    #[error("{} (metamethod '{}')", .1, &.0.name()[2..])]
+    Call(MetaMethod, MetaCallError),
+    /// An operand has the wrong type. The index of the operand is used to find the name of its variable,
+    /// it is `None` if this is about some other value.
+    #[error("attempt to {} a {} value", .0.verb(), .1)]
+    Operand(MetaMethod, &'static str, Option<u8>),
+    #[error("{}", if .0 == .1 {
+        format!("attempt to compare two {} values", .0)
+    } else {
+        format!("attempt to compare {} with {}", .0, .1)
+    })]
+    Compare(&'static str, &'static str),
+    #[error("number has no integer representation")]
+    NoInteger(u8),
+    #[error("attempt to divide by zero")]
+    DivideByZero,
+    #[error("attempt to perform 'n%0'")]
+    ModuloByZero,
+    #[error("{0}")]
+    IndexKeyError(InvalidTableKey),
+    #[error("string length overflow")]
     ConcatOverflow,
     #[error("not enough memory")]
-    OutOfMemory(#[from] MemoryError),
+    OutOfMemory(#[source] MemoryError),
+}
+
+impl MetaOperatorError {
+    /// The index of the operand that has caused this error, if there is one.
+    pub fn operand(&self) -> Option<u8> {
+        match *self {
+            Self::Operand(_, _, operand) => operand,
+            Self::NoInteger(operand) => Some(operand),
+            _ => None,
+        }
+    }
+
+    /// Why an operation isn't possible with two values that have no metamethod for it.
+    #[cold]
+    fn binary<'gc>(method: MetaMethod, lhs: Value<'gc>, rhs: Value<'gc>) -> Self {
+        let (is_valid, has_integer): (fn(Value) -> bool, _) = match method {
+            MetaMethod::Lt | MetaMethod::Le => {
+                return Self::Compare(lhs.type_name(), rhs.type_name());
+            }
+            MetaMethod::Concat => (|v| v.is_implicit_string(), true),
+            MetaMethod::BAnd
+            | MetaMethod::BOr
+            | MetaMethod::BXor
+            | MetaMethod::Shl
+            | MetaMethod::Shr => (|v| v.to_number().is_some(), false),
+            _ => (|v| v.to_number().is_some(), true),
+        };
+        if !is_valid(lhs) {
+            Self::Operand(method, lhs.type_name(), Some(0))
+        } else if !is_valid(rhs) {
+            Self::Operand(method, rhs.type_name(), Some(1))
+        } else if !has_integer {
+            Self::NoInteger(lhs.to_integer().is_some() as u8)
+        } else if method == MetaMethod::Mod {
+            Self::ModuloByZero
+        } else {
+            Self::DivideByZero
+        }
+    }
+}
+
+impl From<MemoryError> for MetaOperatorError {
+    fn from(err: MemoryError) -> Self {
+        Self::OutOfMemory(err)
+    }
+}
+
+impl From<InvalidTableKey> for MetaOperatorError {
+    fn from(err: InvalidTableKey) -> Self {
+        Self::IndexKeyError(err)
+    }
 }
 
 impl From<TableError> for MetaOperatorError {
@@ -172,13 +237,15 @@ impl From<TableError> for MetaOperatorError {
 }
 
 #[derive(Debug, Copy, Clone, Error)]
-#[error("could not call a {} value", .0)]
+#[error("attempt to call a {} value", .0)]
 pub struct MetaCallError(&'static str);
 
-fn get_metatable<'gc>(val: Value<'gc>) -> Option<Table<'gc>> {
+/// The metatable used by all operations, strings share a single one.
+pub fn metatable<'gc>(ctx: Context<'gc>, val: Value<'gc>) -> Option<Table<'gc>> {
     match val {
         Value::Table(t) => t.metatable(),
         Value::UserData(u) => u.metatable(),
+        Value::String(_) => ctx.string_metatable(),
         _ => None,
     }
 }
@@ -188,9 +255,19 @@ fn get_metamethod<'gc>(
     val: Value<'gc>,
     method: MetaMethod,
 ) -> Option<Value<'gc>> {
-    get_metatable(val)
+    metatable(ctx, val)
         .map(|mt| mt.get_value(ctx, method))
         .filter(|v| !v.is_nil())
+}
+
+/// The function which has to be called when a variable with the attribute `<close>` goes out of scope.
+pub fn close<'gc>(ctx: Context<'gc>, v: Value<'gc>) -> Result<Function<'gc>, MetaOperatorError> {
+    let metamethod = get_metamethod(ctx, v, MetaMethod::Close).unwrap_or_default();
+    call(ctx, metamethod).map_err(|e| MetaOperatorError::Call(MetaMethod::Close, e))
+}
+
+pub(crate) fn is_closable<'gc>(ctx: Context<'gc>, v: Value<'gc>) -> bool {
+    get_metamethod(ctx, v, MetaMethod::Close).is_some()
 }
 
 /// The number of steps in a chain of `__index` or `__newindex` tables that are directly followed.
@@ -223,32 +300,19 @@ pub fn index<'gc>(
 
                 idx
             }
-            Value::UserData(u) if u.metatable().is_some() => {
-                let idx = if let Some(mt) = u.metatable() {
-                    mt.get_value(ctx, MetaMethod::Index)
-                } else {
-                    Value::Nil
-                };
-
-                if idx.is_nil() {
-                    return Err(MetaOperatorError::Unary(
-                        MetaMethod::Index,
-                        table.type_name(),
-                    ));
-                }
-
-                idx
-            }
             _ => {
-                return Err(MetaOperatorError::Unary(
+                get_metamethod(ctx, table, MetaMethod::Index).ok_or(MetaOperatorError::Operand(
                     MetaMethod::Index,
                     table.type_name(),
-                ))
+                    (steps == 0).then_some(0),
+                ))?
             }
         };
 
         match idx {
-            Value::Table(_) if steps < MAX_DIRECT_CHAIN => {
+            // Everything that is not a function is indexed itself, which may not be possible.
+            Value::Function(_) => break idx,
+            _ if steps < MAX_DIRECT_CHAIN => {
                 steps += 1;
                 table = idx;
             }
@@ -278,7 +342,11 @@ pub fn index<'gc>(
     // loops due to metamethod chains. Changing `MetaCall` to use sequences also has a potential
     // performance benefit because a `BoxSequence` can avoid allocation when the sequence is a ZST.
     Ok(MetaResult::Call(match idx {
-        table @ (Value::Table(_) | Value::UserData(_)) => MetaCall {
+        Value::Function(function) => MetaCall {
+            function,
+            args: [table, key],
+        },
+        table => MetaCall {
             function: Callback::from_fn(&ctx, |ctx, _, mut stack| {
                 let table = stack.get(0);
                 let key = stack.get(1);
@@ -299,10 +367,6 @@ pub fn index<'gc>(
                 }
             })
             .into(),
-            args: [table, key],
-        },
-        _ => MetaCall {
-            function: call(ctx, idx).map_err(|e| MetaOperatorError::Call(MetaMethod::Index, e))?,
             args: [table, key],
         },
     }))
@@ -340,30 +404,19 @@ pub fn new_index<'gc>(
 
                 idx
             }
-            Value::UserData(u) if u.metatable().is_some() => {
-                let idx = if let Some(mt) = u.metatable() {
-                    mt.get_value(ctx, MetaMethod::NewIndex)
-                } else {
-                    Value::Nil
-                };
-
-                if idx.is_nil() {
-                    return Err(
-                        MetaOperatorError::Unary(MetaMethod::NewIndex, table.type_name()).into(),
-                    );
-                }
-
-                idx
-            }
-            _ => {
-                return Err(
-                    MetaOperatorError::Unary(MetaMethod::NewIndex, table.type_name()).into(),
-                );
-            }
+            _ => get_metamethod(ctx, table, MetaMethod::NewIndex).ok_or(
+                MetaOperatorError::Operand(
+                    MetaMethod::NewIndex,
+                    table.type_name(),
+                    (steps == 0).then_some(0),
+                ),
+            )?,
         };
 
         match idx {
-            Value::Table(_) if steps < MAX_DIRECT_CHAIN => {
+            // Everything that is not a function is indexed itself, which may not be possible.
+            Value::Function(_) => break idx,
+            _ if steps < MAX_DIRECT_CHAIN => {
                 steps += 1;
                 table = idx;
             }
@@ -372,7 +425,11 @@ pub fn new_index<'gc>(
     };
 
     Ok(Some(match idx {
-        table @ (Value::Table(_) | Value::UserData(_)) => MetaCall {
+        Value::Function(function) => MetaCall {
+            function,
+            args: [table, key, value],
+        },
+        table => MetaCall {
             function: Callback::from_fn(&ctx, |ctx, _, mut stack| {
                 // NOTE: Potential for indexing loop here, see note in __index.
                 let (table, key, value): (Value, Value, Value) = stack.consume(ctx)?;
@@ -389,24 +446,15 @@ pub fn new_index<'gc>(
             .into(),
             args: [table, key, value],
         },
-        _ => MetaCall {
-            function: call(ctx, idx)
-                .map_err(|e| MetaOperatorError::Call(MetaMethod::NewIndex, e))?,
-            args: [table, key, value],
-        },
     }))
 }
 
 pub fn call<'gc>(ctx: Context<'gc>, v: Value<'gc>) -> Result<Function<'gc>, MetaCallError> {
-    let metatable = match v {
-        Value::Function(f) => return Ok(f),
-        Value::Table(t) => t.metatable(),
-        Value::UserData(ud) => ud.metatable(),
-        _ => None,
+    if let Value::Function(f) = v {
+        return Ok(f);
     }
-    .ok_or(MetaCallError(v.type_name()))?;
 
-    match metatable.get_value(ctx, MetaMethod::Call) {
+    match get_metamethod(ctx, v, MetaMethod::Call).ok_or(MetaCallError(v.type_name()))? {
         f @ (Value::Function(_) | Value::Table(_) | Value::UserData(_)) => Ok(
             // NOTE: Potential for infinite or arbitrarily long chains here, see note in __index.
             //
@@ -424,26 +472,25 @@ pub fn call<'gc>(ctx: Context<'gc>, v: Value<'gc>) -> Result<Function<'gc>, Meta
     }
 }
 
-pub fn len<'gc>(ctx: Context<'gc>, v: Value<'gc>) -> Result<MetaResult<'gc, 1>, MetaOperatorError> {
-    if let Some(metatable) = match v {
-        Value::Table(t) => t.metatable(),
-        Value::UserData(u) => u.metatable(),
-        _ => None,
-    } {
-        let len = metatable.get_value(ctx, MetaMethod::Len);
-        if !len.is_nil() {
-            return Ok(MetaResult::Call(MetaCall {
-                function: call(ctx, len)
-                    .map_err(|e| MetaOperatorError::Call(MetaMethod::Len, e))?,
-                args: [v],
-            }));
-        }
+pub fn len<'gc>(ctx: Context<'gc>, v: Value<'gc>) -> Result<MetaResult<'gc, 2>, MetaOperatorError> {
+    if let Value::String(s) = v {
+        return Ok(MetaResult::Value(s.len().into()));
+    }
+
+    if let Some(len) = get_metamethod(ctx, v, MetaMethod::Len) {
+        return Ok(MetaResult::Call(MetaCall {
+            function: call(ctx, len).map_err(|e| MetaOperatorError::Call(MetaMethod::Len, e))?,
+            args: [v, v],
+        }));
     }
 
     match v {
-        Value::String(s) => Ok(MetaResult::Value(s.len().into())),
         Value::Table(t) => Ok(MetaResult::Value(t.length().into())),
-        f => Err(MetaOperatorError::Unary(MetaMethod::Len, f.type_name())),
+        f => Err(MetaOperatorError::Operand(
+            MetaMethod::Len,
+            f.type_name(),
+            Some(0),
+        )),
     }
 }
 
@@ -451,25 +498,41 @@ pub fn tostring<'gc>(
     ctx: Context<'gc>,
     v: Value<'gc>,
 ) -> Result<MetaResult<'gc, 1>, MetaOperatorError> {
-    if let Some(metatable) = match v {
-        Value::Table(t) => t.metatable(),
-        Value::UserData(u) => u.metatable(),
-        _ => None,
-    } {
-        let tostring = metatable.get_value(ctx, MetaMethod::ToString);
-        if !tostring.is_nil() {
-            return Ok(MetaResult::Call(MetaCall {
-                function: call(ctx, tostring)
-                    .map_err(|e| MetaOperatorError::Call(MetaMethod::ToString, e))?,
-                args: [v],
-            }));
-        }
+    if let Some(tostring) = get_metamethod(ctx, v, MetaMethod::ToString) {
+        return Ok(MetaResult::Call(MetaCall {
+            function: call(ctx, tostring)
+                .map_err(|e| MetaOperatorError::Call(MetaMethod::ToString, e))?,
+            args: [v],
+        }));
     }
 
-    Ok(match v {
-        v @ Value::String(_) => MetaResult::Value(v),
-        v => MetaResult::Value(intern_display(ctx, v.display()).into()),
-    })
+    let name = metatable(ctx, v).map(|mt| mt.get_value(ctx, "__name"));
+    Ok(MetaResult::Value(match (v, name) {
+        (Value::String(_), _) => v,
+        (Value::Table(t), Some(Value::String(name))) => {
+            let id = Gc::id(t.into_inner());
+            intern_display(ctx, format_args!("{}: {id:p}", name.display_lossy())).into()
+        }
+        (Value::UserData(u), Some(Value::String(name))) => {
+            let id = Gc::id(u.into_inner());
+            intern_display(ctx, format_args!("{}: {id:p}", name.display_lossy())).into()
+        }
+        _ => intern_display(ctx, v.display()).into(),
+    }))
+}
+
+/// Compare two values without using any metamethod.
+pub fn raw_equal<'gc>(lhs: Value<'gc>, rhs: Value<'gc>) -> bool {
+    match (lhs, rhs) {
+        (Value::Table(a), Value::Table(b)) => a == b,
+        (Value::UserData(a), Value::UserData(b)) => a == b,
+        (Value::Function(a), Value::Function(b)) => a == b,
+        (Value::Thread(a), Value::Thread(b)) => a == b,
+        _ => match (lhs.to_constant(), rhs.to_constant()) {
+            (Some(a), Some(b)) => a.is_equal(&b),
+            _ => false,
+        },
+    }
 }
 
 pub fn equal<'gc>(
@@ -550,58 +613,17 @@ fn meta_metaop<'gc>(
     method: MetaMethod,
     const_op: impl Fn(Context<'gc>, Value<'gc>, Value<'gc>) -> Option<Value<'gc>>,
 ) -> Result<MetaResult<'gc, 2>, MetaOperatorError> {
-    Ok(match (lhs, rhs) {
-        (Value::Table(_) | Value::UserData(_), Value::Table(_) | Value::UserData(_)) => {
-            if let Some(m) = get_metamethod(ctx, lhs, method) {
-                MetaResult::Call(MetaCall {
-                    function: call(ctx, m).map_err(|e| MetaOperatorError::Call(method, e))?,
-                    args: [lhs, rhs],
-                })
-            } else if let Some(m) = get_metamethod(ctx, rhs, method) {
-                MetaResult::Call(MetaCall {
-                    function: call(ctx, m).map_err(|e| MetaOperatorError::Call(method, e))?,
-                    args: [lhs, rhs],
-                })
-            } else {
-                return Err(MetaOperatorError::Binary(
-                    method,
-                    lhs.type_name(),
-                    rhs.type_name(),
-                ));
-            }
-        }
-        (Value::Table(_) | Value::UserData(_), _) => {
-            if let Some(m) = get_metamethod(ctx, lhs, method) {
-                MetaResult::Call(MetaCall {
-                    function: call(ctx, m).map_err(|e| MetaOperatorError::Call(method, e))?,
-                    args: [lhs, rhs],
-                })
-            } else {
-                return Err(MetaOperatorError::Binary(
-                    method,
-                    lhs.type_name(),
-                    rhs.type_name(),
-                ));
-            }
-        }
-        (_, Value::Table(_) | Value::UserData(_)) => {
-            if let Some(m) = get_metamethod(ctx, rhs, method) {
-                MetaResult::Call(MetaCall {
-                    function: call(ctx, m).map_err(|e| MetaOperatorError::Call(method, e))?,
-                    args: [lhs, rhs],
-                })
-            } else {
-                return Err(MetaOperatorError::Binary(
-                    method,
-                    lhs.type_name(),
-                    rhs.type_name(),
-                ));
-            }
-        }
-        (a, b) => const_op(ctx, a, b)
-            .ok_or_else(|| MetaOperatorError::Binary(method, lhs.type_name(), rhs.type_name()))?
-            .into(),
-    })
+    if let Some(value) = const_op(ctx, lhs, rhs) {
+        return Ok(value.into());
+    }
+
+    let metamethod = get_metamethod(ctx, lhs, method)
+        .or_else(|| get_metamethod(ctx, rhs, method))
+        .ok_or_else(|| MetaOperatorError::binary(method, lhs, rhs))?;
+    Ok(MetaResult::Call(MetaCall {
+        function: call(ctx, metamethod).map_err(|e| MetaOperatorError::Call(method, e))?,
+        args: [lhs, rhs],
+    }))
 }
 
 fn meta_unary_metaop<'gc>(
@@ -609,22 +631,23 @@ fn meta_unary_metaop<'gc>(
     arg: Value<'gc>,
     method: MetaMethod,
     const_op: impl Fn(Value<'gc>) -> Option<Value<'gc>>,
-) -> Result<MetaResult<'gc, 1>, MetaOperatorError> {
-    Ok(match arg {
-        Value::Table(_) | Value::UserData(_) => {
-            if let Some(m) = get_metamethod(ctx, arg, method) {
-                MetaResult::Call(MetaCall {
-                    function: call(ctx, m).map_err(|e| MetaOperatorError::Call(method, e))?,
-                    args: [arg],
-                })
-            } else {
-                return Err(MetaOperatorError::Unary(method, arg.type_name()));
-            }
+) -> Result<MetaResult<'gc, 2>, MetaOperatorError> {
+    if let Some(value) = const_op(arg) {
+        return Ok(value.into());
+    }
+
+    let metamethod = get_metamethod(ctx, arg, method).ok_or_else(|| {
+        if method == MetaMethod::BNot && arg.to_number().is_some() {
+            MetaOperatorError::NoInteger(0)
+        } else {
+            MetaOperatorError::Operand(method, arg.type_name(), Some(0))
         }
-        val => const_op(val)
-            .ok_or_else(|| MetaOperatorError::Unary(method, arg.type_name()))?
-            .into(),
-    })
+    })?;
+    Ok(MetaResult::Call(MetaCall {
+        function: call(ctx, metamethod).map_err(|e| MetaOperatorError::Call(method, e))?,
+        // As in PUC-Rio Lua, the second operand is the same as the first one.
+        args: [arg, arg],
+    }))
 }
 
 pub fn add<'gc>(
@@ -700,7 +723,7 @@ pub fn exponentiate<'gc>(
 pub fn negate<'gc>(
     ctx: Context<'gc>,
     lhs: Value<'gc>,
-) -> Result<MetaResult<'gc, 1>, MetaOperatorError> {
+) -> Result<MetaResult<'gc, 2>, MetaOperatorError> {
     meta_unary_metaop(ctx, lhs, MetaMethod::Unm, |val| {
         Some(val.to_constant()?.negate()?.into())
     })
@@ -709,7 +732,7 @@ pub fn negate<'gc>(
 pub fn bitwise_not<'gc>(
     ctx: Context<'gc>,
     lhs: Value<'gc>,
-) -> Result<MetaResult<'gc, 1>, MetaOperatorError> {
+) -> Result<MetaResult<'gc, 2>, MetaOperatorError> {
     meta_unary_metaop(ctx, lhs, MetaMethod::BNot, |val| {
         Some(val.to_constant()?.bitwise_not()?.into())
     })
@@ -859,6 +882,28 @@ pub fn concat_many<'gc>(
 ) -> Result<ConcatMetaResult<'gc>, MetaOperatorError> {
     if let Some(s) = concat_strings(ctx, values, b"")? {
         return Ok(ConcatMetaResult::Value(Value::String(s)));
+    }
+
+    // Values are concatenated from right to left.
+    if let Some(i) = values
+        .iter()
+        .rposition(|v| !v.is_implicit_string())
+        .filter(|_| {
+            values
+                .iter()
+                .all(|&v| metatable(ctx, v).is_none() || v.is_implicit_string())
+        })
+    {
+        let i = if i > 1 || i + 1 < values.len() || values[0].is_implicit_string() {
+            i
+        } else {
+            0
+        };
+        return Err(MetaOperatorError::Operand(
+            MetaMethod::Concat,
+            values[i].type_name(),
+            u8::try_from(i).ok(),
+        ));
     }
 
     // Fall back to a sequence-based implemenation to handle metamethods

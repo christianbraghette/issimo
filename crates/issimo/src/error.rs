@@ -11,16 +11,66 @@ use issimo_gc::{metrics::MemoryError, Collect, Gc, Rootable};
 use thiserror::Error;
 
 use crate::{
-    Callback, CallbackReturn, Context, FromValue, Function, Integer, IntoValue, MetaMethod, Number,
-    Singleton, Table, UserData, Value,
+    num::display_number, Callback, CallbackReturn, Context, FromValue, Function, Integer,
+    IntoValue, MetaMethod, Number, Singleton, Table, UserData, Value,
 };
 
-#[derive(Debug, Clone, Copy, Error)]
-#[error("type error, expected {expected}, found {found}")]
+/// A Lua value does not have the type that is expected by Rust code.
+///
+/// If a callback fails with this error, Lua code sees a message like `bad argument #1 to 'insert'
+/// (table expected, got nil)`.
+#[derive(Debug, Clone, Copy)]
 pub struct TypeError {
+    /// The index of the argument, starting from 1, or 0 if this is not about an argument.
+    pub argument: u8,
+    /// Empty if `found` is already the entire description of the error.
     pub expected: &'static str,
     pub found: &'static str,
 }
+
+impl StdError for TypeError {}
+
+impl fmt::Display for TypeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.expected.is_empty() {
+            f.write_str(self.found)
+        } else {
+            write!(f, "{} expected, got {}", self.expected, self.found)
+        }
+    }
+}
+
+impl TypeError {
+    pub fn new(expected: &'static str, found: &'static str) -> Self {
+        Self {
+            argument: 0,
+            expected,
+            found,
+        }
+    }
+
+    /// An error about the value of an argument, and not about its type.
+    pub fn invalid_argument(argument: u8, message: &'static str) -> Self {
+        Self {
+            argument,
+            expected: "",
+            found: message,
+        }
+    }
+
+    pub fn with_argument(mut self, argument: u8) -> Self {
+        self.argument = argument;
+        self
+    }
+}
+
+/// A simple error message.
+///
+/// Like with `luaL_error` in PUC-Rio Lua, Lua code sees it as a string that starts with the position from
+/// where the callback has been called.
+#[derive(Debug, Clone, Copy, Error)]
+#[error("{0}")]
+pub struct ErrorMessage(pub &'static str);
 
 /// An error raised directly from Lua which contains a Lua value.
 ///
@@ -60,17 +110,17 @@ pub enum ExternLuaError {
     Boolean(bool),
     #[error("{0}")]
     Integer(Integer),
-    #[error("{0}")]
+    #[error("{}", display_number(*.0))]
     Number(Number),
     #[error("{0}")]
     String(StdString),
-    #[error("<table {0:p}>")]
+    #[error("table: {0:p}")]
     Table(*const ()),
-    #[error("<function {0:p}>")]
+    #[error("function: {0:p}")]
     Function(*const ()),
-    #[error("<thread {0:p}>")]
+    #[error("thread: {0:p}")]
     Thread(*const ()),
-    #[error("<userdata {0:p}>")]
+    #[error("userdata: {0:p}")]
     UserData(*const ()),
 }
 

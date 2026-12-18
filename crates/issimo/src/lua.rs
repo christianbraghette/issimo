@@ -2,6 +2,7 @@ use core::{cell::Cell, future, ops, task::Poll};
 
 use issimo_gc::{
     arena::{CollectionPhase, Root},
+    lock::Lock,
     metrics::{MemoryError, Metrics, Pacing},
     Arena, Collect, Gc, Mutation, Rootable,
 };
@@ -95,6 +96,15 @@ impl<'gc> Context<'gc> {
         Root<'gc, S>: Sized + Singleton<'gc> + Collect,
     {
         self.state.registry.singleton::<S>(self)
+    }
+
+    /// The metatable of all strings, which makes it possible to call methods like `s:len()`.
+    pub fn string_metatable(self) -> Option<Table<'gc>> {
+        self.state.string_metatable.get()
+    }
+
+    pub fn set_string_metatable(self, metatable: Option<Table<'gc>>) {
+        self.state.string_metatable.set(&self, metatable);
     }
 
     /// Calls `ctx.registry().stash(ctx, s)`.
@@ -318,9 +328,7 @@ impl Lua {
 
     fn finish_cycle(&mut self, shrink_threads: bool) {
         if self.arena.collection_phase() != CollectionPhase::Sweeping {
-            self.arena.mark_all().unwrap().finalize(|fc, root| {
-                root.finalizers.prepare(fc);
-            });
+            self.resurrect();
             self.arena.mark_all().unwrap().finalize(|fc, root| {
                 root.finalizers.finalize(fc);
                 root.strings.finalize(fc);
@@ -332,6 +340,27 @@ impl Lua {
 
         self.arena.collect_all();
         assert!(self.arena.collection_phase() == CollectionPhase::Sleeping);
+    }
+
+    /// Find all objects that are not reachable, but have to be kept alive for some other reason.
+    fn resurrect(&mut self) {
+        fn prepare(arena: &mut Arena<Rootable![State<'_>]>) {
+            while arena
+                .mark_all()
+                .unwrap()
+                .finalize(|fc, root| root.finalizers.prepare(fc))
+            {}
+        }
+
+        prepare(&mut self.arena);
+        if self
+            .arena
+            .mark_all()
+            .unwrap()
+            .finalize(|fc, root| root.finalizers.resurrect_finalized(fc))
+        {
+            prepare(&mut self.arena);
+        }
     }
 
     pub fn gc_metrics(&self) -> &Metrics {
@@ -373,10 +402,8 @@ impl Lua {
             if self.arena.collection_phase() == CollectionPhase::Sweeping {
                 self.arena.collect_debt();
             } else {
-                if let Some(marked) = self.arena.mark_debt() {
-                    marked.finalize(|fc, root| {
-                        root.finalizers.prepare(fc);
-                    });
+                if self.arena.mark_debt().is_some() {
+                    self.resurrect();
                     self.arena.mark_all().unwrap().finalize(|fc, root| {
                         root.finalizers.finalize(fc);
                         root.strings.finalize(fc);
@@ -572,6 +599,7 @@ struct State<'gc> {
     finalizers: Finalizers<'gc>,
     memory_state: Gc<'gc, Cell<MemoryState>>,
     memory_error: Gc<'gc, RuntimeError>,
+    string_metatable: Gc<'gc, Lock<Option<Table<'gc>>>>,
     #[cfg(feature = "compiler")]
     max_nesting: Gc<'gc, Cell<usize>>,
 }
@@ -588,6 +616,7 @@ impl<'gc> State<'gc> {
             finalizers: Finalizers::new(mc),
             memory_state: Gc::new_static(mc, Cell::new(MemoryState::Normal)),
             memory_error: Gc::new(mc, RuntimeError::new(mc.metrics().out_of_memory())),
+            string_metatable: Gc::new(mc, Lock::new(None)),
             #[cfg(feature = "compiler")]
             max_nesting: Gc::new_static(mc, Cell::new(DEFAULT_MAX_NESTING)),
         }

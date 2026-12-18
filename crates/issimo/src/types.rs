@@ -163,6 +163,16 @@ pub struct OpCodeLine {
     pub line_number: LineNumber,
 }
 
+/// The name of a local variable, and the opcodes for which it is in the given register.
+#[derive(Debug, Copy, Clone, Collect)]
+#[collect(no_drop)]
+pub struct LocalVariable<S> {
+    pub name: S,
+    pub register: RegisterIndex,
+    pub start: u32,
+    pub end: u32,
+}
+
 #[derive(Debug, Copy, Clone, Collect)]
 #[collect(no_drop)]
 pub enum FunctionRef<S> {

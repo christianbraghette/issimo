@@ -169,7 +169,7 @@ do
     assert(cmp_array_recurse(a..b..c, { "concat", { "a" }, { "concat", { "b" }, { "c" } } }))
     assert(cmp_array_recurse((a..b)..c, { "concat", { "concat", { "a" }, { "b" } }, { "c" } }))
 
-    if _VERSION == "issimo" then
+    if coroutine.yieldto then
         assert(cmp_array_recurse(
             table.concat({ a, b, c }),
             { "concat", { "a" }, { "concat", { "b" }, { "c" } } }

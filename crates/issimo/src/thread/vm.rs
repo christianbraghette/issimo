@@ -1,11 +1,11 @@
 use crate::{
     meta_ops::{self, ConcatMetaResult, MetaResult},
-    num::{integer_le_number, number_le_integer},
+    num::{ceil, floor, number_to_integer, Unsigned},
     opcode::{OpCode, Operation, RCIndex},
     table::RawTable,
     thread::thread::MetaReturn,
     types::{RegisterIndex, UpValueDescriptor, VarCount},
-    Closure, Constant, Context, Function, String, Table, Value,
+    Closure, Constant, Context, Function, Integer, String, Table, Value,
 };
 use alloc::borrow::ToOwned;
 
@@ -174,6 +174,9 @@ pub(super) fn run_vm<'gc>(
             }
 
             Operation::Return { start, count } => {
+                if lua_frame.close_variable(ctx, RegisterIndex(0))? {
+                    break;
+                }
                 lua_frame.return_upper(&ctx, start, count)?;
                 break;
             }
@@ -187,10 +190,19 @@ pub(super) fn run_vm<'gc>(
                 offset,
                 close_upvalues,
             } => {
-                *registers.pc = add_offset(*registers.pc, offset);
                 if let Some(r) = close_upvalues.to_u8() {
+                    if lua_frame.close_variable(ctx, RegisterIndex(r))? {
+                        break;
+                    }
+                    registers = lua_frame.registers();
                     registers.close_upvalues(&ctx, RegisterIndex(r));
                 }
+                *registers.pc = add_offset(*registers.pc, offset);
+            }
+
+            Operation::MarkClose { value, name } => {
+                lua_frame.mark_to_close(ctx, value, name)?;
+                registers = lua_frame.registers();
             }
 
             Operation::Test { value, is_true } => {
@@ -233,86 +245,46 @@ pub(super) fn run_vm<'gc>(
             }
 
             Operation::NumericForPrep { base, jump } => {
-                registers.stack_frame[base.0 as usize] = raw_subtract(
-                    registers.stack_frame[base.0 as usize],
-                    registers.stack_frame[base.0 as usize + 2],
-                )
-                .ok_or_else(|| {
-                    VMError::BadForLoopPrep(
-                        registers.stack_frame[base.0 as usize].type_name(),
-                        registers.stack_frame[base.0 as usize + 2].type_name(),
-                    )
-                })?;
-                *registers.pc = add_offset(*registers.pc, jump);
+                let base = base.0 as usize;
+                if !prepare_numeric_for(&mut registers.stack_frame[base..base + 4])? {
+                    *registers.pc = add_offset(*registers.pc, jump);
+                }
             }
 
             Operation::NumericForLoop { base, jump } => {
-                match (
-                    registers.stack_frame[base.0 as usize],
-                    registers.stack_frame[base.0 as usize + 1],
-                    registers.stack_frame[base.0 as usize + 2],
-                ) {
-                    (Value::Integer(index), Value::Integer(limit), Value::Integer(step)) => {
-                        let (index, overflow) = index.overflowing_add(step);
-                        registers.stack_frame[base.0 as usize] = Value::Integer(index);
-
-                        let past_end = overflow
-                            || if step < 0 {
-                                index < limit
-                            } else {
-                                index > limit
-                            };
-                        if !past_end {
+                let base = base.0 as usize;
+                let values: [Value; 4] = registers.stack_frame[base..base + 4].try_into().unwrap();
+                match values {
+                    [Value::Integer(index), Value::Integer(count), Value::Integer(step), _] => {
+                        // The number of iterations does not have a sign.
+                        if count != 0 {
+                            let index = Value::Integer(index.wrapping_add(step));
+                            registers.stack_frame[base] = index;
+                            registers.stack_frame[base + 1] = Value::Integer(count.wrapping_sub(1));
+                            registers.stack_frame[base + 3] = index;
                             *registers.pc = add_offset(*registers.pc, jump);
-                            registers.stack_frame[base.0 as usize + 3] = Value::Integer(index);
                         }
                     }
-                    (Value::Integer(index), limit, Value::Integer(step)) => {
-                        if let Some(limit) = limit.to_number() {
-                            let (index, overflow) = index.overflowing_add(step);
-                            registers.stack_frame[base.0 as usize] = Value::Integer(index);
-
-                            let past_end = overflow
-                                || if step < 0 {
-                                    !number_le_integer(limit, index)
-                                } else {
-                                    !integer_le_number(index, limit)
-                                };
-                            if !past_end {
-                                *registers.pc = add_offset(*registers.pc, jump);
-                                registers.stack_frame[base.0 as usize + 3] = Value::Integer(index);
-                            }
+                    [Value::Number(index), Value::Number(limit), Value::Number(step), _] => {
+                        let index = index + step;
+                        let has_next = if step > 0.0 {
+                            index <= limit
                         } else {
-                            return Err(VMError::BadForLoop(
-                                "integer",
-                                limit.type_name(),
-                                "integer",
-                            ));
+                            limit <= index
+                        };
+                        if has_next {
+                            registers.stack_frame[base] = Value::Number(index);
+                            registers.stack_frame[base + 3] = Value::Number(index);
+                            *registers.pc = add_offset(*registers.pc, jump);
                         }
                     }
-                    (index, limit, step) => {
-                        if let (Some(index), Some(limit), Some(step)) =
-                            (index.to_number(), limit.to_number(), step.to_number())
-                        {
-                            let index = index + step;
-                            registers.stack_frame[base.0 as usize] = Value::Number(index);
-
-                            let past_end = if step < 0.0 {
-                                !(index >= limit)
-                            } else {
-                                !(index <= limit)
-                            };
-                            if !past_end {
-                                *registers.pc = add_offset(*registers.pc, jump);
-                                registers.stack_frame[base.0 as usize + 3] = Value::Number(index);
-                            }
-                        } else {
-                            return Err(VMError::BadForLoop(
-                                index.type_name(),
-                                limit.type_name(),
-                                step.type_name(),
-                            ));
-                        }
+                    // Only possible in bytecode that has not been created by the compiler.
+                    [index, limit, step, _] => {
+                        return Err(VMError::BadForLoop(
+                            index.type_name(),
+                            limit.type_name(),
+                            step.type_name(),
+                        ));
                     }
                 }
             }
@@ -323,9 +295,9 @@ pub(super) fn run_vm<'gc>(
             }
 
             Operation::GenericForLoop { base, jump } => {
-                if registers.stack_frame[base.0 as usize + 1].to_bool() {
-                    registers.stack_frame[base.0 as usize] =
-                        registers.stack_frame[base.0 as usize + 1];
+                let control = registers.stack_frame[base.0 as usize + 2];
+                if !control.is_nil() {
+                    registers.stack_frame[base.0 as usize] = control;
                     *registers.pc = add_offset(*registers.pc, jump);
                 }
             }
@@ -736,6 +708,68 @@ fn add_offset(pc: usize, offset: i16) -> usize {
     pc.checked_add_signed(offset as isize).unwrap()
 }
 
-fn raw_subtract<'gc>(lhs: Value<'gc>, rhs: Value<'gc>) -> Option<Value<'gc>> {
-    Some(lhs.to_constant()?.subtract(&rhs.to_constant()?)?.into())
+/// Prepare the registers of a numeric `for` loop, returns false if it has no iterations.
+///
+/// For loops over integers, the limit is replaced by the number of iterations after the first one. This
+/// way the index can't overflow.
+fn prepare_numeric_for<'gc>(registers: &mut [Value<'gc>]) -> Result<bool, VMError> {
+    let [init, limit, step, variable] = registers else {
+        unreachable!();
+    };
+
+    if let (&mut Value::Integer(i), &mut Value::Integer(s)) = (&mut *init, &mut *step) {
+        if s == 0 {
+            return Err(VMError::ForStepIsZero);
+        }
+        let last = match *limit {
+            Value::Integer(limit) => limit,
+            other => {
+                let limit = other
+                    .to_number()
+                    .ok_or(VMError::BadForValue("limit", other.type_name()))?;
+                if limit.is_nan() {
+                    return Ok(false);
+                }
+                // Limits that don't fit in an integer are never reached, or already exceeded.
+                let rounded = if s > 0 { floor(limit) } else { ceil(limit) };
+                match number_to_integer(rounded) {
+                    Some(limit) => limit,
+                    None if (rounded > 0.0) != (s > 0) => return Ok(false),
+                    None if rounded > 0.0 => Integer::MAX,
+                    None => Integer::MIN,
+                }
+            }
+        };
+        if if s > 0 { i > last } else { i < last } {
+            return Ok(false);
+        }
+        let distance = if s > 0 {
+            last.wrapping_sub(i)
+        } else {
+            i.wrapping_sub(last)
+        };
+        *limit = Value::Integer((distance as Unsigned / s.unsigned_abs()) as Integer);
+        *variable = *init;
+        return Ok(true);
+    }
+
+    let to_number = |value: Value<'gc>, name| {
+        value
+            .to_number()
+            .ok_or(VMError::BadForValue(name, value.type_name()))
+    };
+    let l = to_number(*limit, "limit")?;
+    let s = to_number(*step, "step")?;
+    let i = to_number(*init, "initial value")?;
+    if s == 0.0 {
+        return Err(VMError::ForStepIsZero);
+    }
+    if if s > 0.0 { l < i } else { i < l } {
+        return Ok(false);
+    }
+    *init = Value::Number(i);
+    *limit = Value::Number(l);
+    *step = Value::Number(s);
+    *variable = *init;
+    Ok(true)
 }

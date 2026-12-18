@@ -4,15 +4,14 @@ use core::{char, fmt};
 
 use thiserror::Error;
 
+use crate::num::display_number;
 use crate::string_utils::{
-    from_digit, from_hex_digit, is_hex_digit, is_space, read_dec_float, read_dec_integer,
-    read_hex_float, read_hex_integer, ALERT_BEEP, BACKSPACE,
+    display_utf8_lossy, encode_utf8, from_digit, from_hex_digit, is_hex_digit, is_space,
+    read_dec_float, read_dec_integer, read_hex_float, read_hex_integer, ALERT_BEEP, BACKSPACE,
 };
 
 use super::{
-    super::string_utils::{
-        debug_utf8_lossy, is_alpha, is_digit, is_newline, FORM_FEED, VERTICAL_TAB,
-    },
+    super::string_utils::{is_alpha, is_digit, is_newline, FORM_FEED, VERTICAL_TAB},
     StringInterner,
 };
 
@@ -150,67 +149,73 @@ impl<S: AsRef<[u8]>> PartialEq for Token<S> {
 
 impl<S: AsRef<[u8]>> fmt::Debug for Token<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Token::Break => write!(f, "Break"),
-            Token::Do => write!(f, "Do"),
-            Token::Else => write!(f, "Else"),
-            Token::ElseIf => write!(f, "ElseIf"),
-            Token::End => write!(f, "End"),
-            Token::Function => write!(f, "Function"),
-            Token::Goto => write!(f, "Goto"),
-            Token::If => write!(f, "If"),
-            Token::In => write!(f, "In"),
-            Token::Local => write!(f, "Local"),
-            Token::Nil => write!(f, "Nil"),
-            Token::For => write!(f, "For"),
-            Token::While => write!(f, "While"),
-            Token::Repeat => write!(f, "Repeat"),
-            Token::Until => write!(f, "Until"),
-            Token::Return => write!(f, "Return"),
-            Token::Then => write!(f, "Then"),
-            Token::True => write!(f, "True"),
-            Token::False => write!(f, "False"),
-            Token::Not => write!(f, "Not"),
-            Token::And => write!(f, "And"),
-            Token::Or => write!(f, "Or"),
-            Token::Minus => write!(f, "Minus"),
-            Token::Add => write!(f, "Add"),
-            Token::Mul => write!(f, "Mul"),
-            Token::Div => write!(f, "Div"),
-            Token::IDiv => write!(f, "IDiv"),
-            Token::Pow => write!(f, "Pow"),
-            Token::Mod => write!(f, "Mod"),
-            Token::Len => write!(f, "Len"),
-            Token::BitNotXor => write!(f, "BitNotXor"),
-            Token::BitAnd => write!(f, "BitAnd"),
-            Token::BitOr => write!(f, "BitOr"),
-            Token::ShiftRight => write!(f, "ShiftRight"),
-            Token::ShiftLeft => write!(f, "ShiftLeft"),
-            Token::Concat => write!(f, "Concat"),
-            Token::Dots => write!(f, "Dots"),
-            Token::Assign => write!(f, "Assign"),
-            Token::LessThan => write!(f, "LessThan"),
-            Token::LessEqual => write!(f, "LessEqual"),
-            Token::GreaterThan => write!(f, "GreaterThan"),
-            Token::GreaterEqual => write!(f, "GreaterEqual"),
-            Token::Equal => write!(f, "Equal"),
-            Token::NotEqual => write!(f, "NotEqual"),
-            Token::Dot => write!(f, "Dot"),
-            Token::SemiColon => write!(f, "SemiColon"),
-            Token::Colon => write!(f, "Colon"),
-            Token::DoubleColon => write!(f, "DoubleColon"),
-            Token::Comma => write!(f, "Comma"),
-            Token::LeftParen => write!(f, "LeftParen"),
-            Token::RightParen => write!(f, "RightParen"),
-            Token::LeftBracket => write!(f, "LeftBracket"),
-            Token::RightBracket => write!(f, "RightBracket"),
-            Token::LeftBrace => write!(f, "LeftBrace"),
-            Token::RightBrace => write!(f, "RightBrace"),
-            Token::Integer(i) => write!(f, "Integer({})", *i),
-            Token::Float(d) => write!(f, "Float({})", *d),
-            Token::Name(n) => write!(f, "Name({:?})", debug_utf8_lossy(n.as_ref())),
-            Token::String(s) => write!(f, "String({:?})", debug_utf8_lossy(s.as_ref())),
-        }
+        write!(f, "Token({self})")
+    }
+}
+
+/// Displays the token in the same way as it is written in the source code.
+impl<S: AsRef<[u8]>> fmt::Display for Token<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Token::Break => "break",
+            Token::Do => "do",
+            Token::Else => "else",
+            Token::ElseIf => "elseif",
+            Token::End => "end",
+            Token::Function => "function",
+            Token::Goto => "goto",
+            Token::If => "if",
+            Token::In => "in",
+            Token::Local => "local",
+            Token::Nil => "nil",
+            Token::For => "for",
+            Token::While => "while",
+            Token::Repeat => "repeat",
+            Token::Until => "until",
+            Token::Return => "return",
+            Token::Then => "then",
+            Token::True => "true",
+            Token::False => "false",
+            Token::Not => "not",
+            Token::And => "and",
+            Token::Or => "or",
+            Token::Minus => "-",
+            Token::Add => "+",
+            Token::Mul => "*",
+            Token::Div => "/",
+            Token::IDiv => "//",
+            Token::Pow => "^",
+            Token::Mod => "%",
+            Token::Len => "#",
+            Token::BitNotXor => "~",
+            Token::BitAnd => "&",
+            Token::BitOr => "|",
+            Token::ShiftRight => ">>",
+            Token::ShiftLeft => "<<",
+            Token::Concat => "..",
+            Token::Dots => "...",
+            Token::Assign => "=",
+            Token::LessThan => "<",
+            Token::LessEqual => "<=",
+            Token::GreaterThan => ">",
+            Token::GreaterEqual => ">=",
+            Token::Equal => "==",
+            Token::NotEqual => "~=",
+            Token::Dot => ".",
+            Token::SemiColon => ";",
+            Token::Colon => ":",
+            Token::DoubleColon => "::",
+            Token::Comma => ",",
+            Token::LeftParen => "(",
+            Token::RightParen => ")",
+            Token::LeftBracket => "[",
+            Token::RightBracket => "]",
+            Token::LeftBrace => "{",
+            Token::RightBrace => "}",
+            Token::Integer(i) => return i.fmt(f),
+            Token::Float(d) => return display_number(*d).fmt(f),
+            Token::Name(s) | Token::String(s) => return display_utf8_lossy(s.as_ref()).fmt(f),
+        })
     }
 }
 
@@ -220,19 +225,19 @@ fn print_char(c: u8) -> char {
 
 #[derive(Debug, Error)]
 pub enum LexError {
-    #[error("short string not finished, expected matching {}", print_char(*.0))]
-    UnfinishedShortString(u8),
-    #[error("unexpected character: {}", print_char(*.0))]
+    #[error("unfinished string")]
+    UnfinishedShortString,
+    #[error("unexpected symbol near '{}'", print_char(*.0))]
     UnexpectedCharacter(u8),
     #[error("hexadecimal digit expected")]
     HexDigitExpected,
-    #[error("missing '{{' in \\u{{xxxx}} escape")]
+    #[error("missing '{{' in \\u{{xxxx}}")]
     EscapeUnicodeStart,
-    #[error("missing '}}' in \\u{{xxxx}} escape")]
+    #[error("missing '}}' in \\u{{xxxx}}")]
     EscapeUnicodeEnd,
-    #[error("invalid unicode value in \\u{{xxxx}} escape")]
+    #[error("UTF-8 value too large")]
     EscapeUnicodeInvalid,
-    #[error("\\ddd escape out of 0-255 range")]
+    #[error("decimal escape too large")]
     EscapeDecimalTooLarge,
     #[error("invalid escape sequence")]
     InvalidEscape,
@@ -289,9 +294,14 @@ where
                         } else {
                             self.advance(2);
 
-                            match (self.peek(0)?, self.peek(1)?) {
-                                (Some(b'['), Some(b'=')) | (Some(b'['), Some(b'[')) => {
-                                    // long comment
+                            // This is only a long comment if all of the delimiter is there.
+                            let mut level = 1;
+                            let is_open = self.peek(0)? == Some(b'[');
+                            while is_open && self.peek(level)? == Some(b'=') {
+                                level += 1;
+                            }
+                            match self.peek(level)? {
+                                Some(b'[') if is_open => {
                                     self.read_long_string(false)?;
                                 }
                                 _ => {
@@ -532,18 +542,18 @@ where
             let c = if let Some(c) = self.peek(0)? {
                 c
             } else {
-                return Err(LexError::UnfinishedShortString(start_quote));
+                return Err(LexError::UnfinishedShortString);
             };
 
             if is_newline(c) {
-                return Err(LexError::UnfinishedShortString(start_quote));
+                return Err(LexError::UnfinishedShortString);
             }
 
             self.advance(1);
             if c == b'\\' {
                 match self
                     .peek(0)?
-                    .ok_or_else(|| LexError::UnfinishedShortString(start_quote))?
+                    .ok_or_else(|| LexError::UnfinishedShortString)?
                 {
                     b'a' => {
                         self.advance(1);
@@ -620,14 +630,21 @@ where
                         self.advance(2);
 
                         let mut u: u32 = 0;
+                        let mut digits = 0;
                         loop {
                             if let Some(c) = self.peek(0)? {
-                                if c == b'}' {
+                                if c == b'}' && digits > 0 {
                                     self.advance(1);
                                     break;
                                 } else if let Some(h) = from_hex_digit(c) {
+                                    if u > u32::MAX >> 5 {
+                                        return Err(LexError::EscapeUnicodeInvalid);
+                                    }
+                                    digits += 1;
                                     u = (u << 4) | h as u32;
                                     self.advance(1);
+                                } else if digits == 0 {
+                                    return Err(LexError::HexDigitExpected);
                                 } else {
                                     return Err(LexError::EscapeUnicodeEnd);
                                 }
@@ -636,11 +653,10 @@ where
                             }
                         }
 
-                        let c = char::from_u32(u).ok_or(LexError::EscapeUnicodeInvalid)?;
-                        let mut buf = [0; 4];
-                        for &b in c.encode_utf8(&mut buf).as_bytes() {
-                            self.string_buffer.push(b);
-                        }
+                        // This also allows values that are not a valid `char`.
+                        let mut buf = [0; 6];
+                        self.string_buffer
+                            .extend_from_slice(encode_utf8(u, &mut buf));
                     }
 
                     b'z' => {

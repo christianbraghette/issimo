@@ -1,7 +1,12 @@
 mod base;
 mod coroutine;
+mod format;
 mod io;
+#[cfg(feature = "compiler")]
+mod load;
 mod math;
+mod pattern;
+mod search;
 mod string;
 mod table;
 

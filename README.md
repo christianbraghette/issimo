@@ -18,9 +18,8 @@ for the VM and for the Rust API. It is not compatible with it.
 
 ## Status
 
-This is experimental, and the API is going to change. The language itself is mostly complete, but large parts
-of the standard library are missing, like `string.format` and pattern matching. [COMPATIBILITY.md](COMPATIBILITY.md)
-lists everything that is available.
+This is experimental, and the API is going to change. The language is compatible with PUC-Rio Lua 5.4, and
+most of the standard library is available. [COMPATIBILITY.md](COMPATIBILITY.md) lists what is missing or different.
 
 The test suite runs on a computer. Firmware for the ESP32 builds, but issimo **has not been tested on real
 hardware yet**.
@@ -90,14 +89,14 @@ The firmware has to provide:
 | `Lua::load_verified_bytecode`| Bytecode, not checked     | Scripts that have been verified when installing them   |
 | `Lua::load`                  | Source code               | Compiling on the device, needs the `compiler` feature  |
 
-The `compiler` feature is enabled by default. Without it, the ESP32 test firmware was about 75KB smaller
-(around 280KB instead of 360KB).
+The `compiler` feature is enabled by default. Without it, the ESP32 test firmware was about 90KB smaller
+(around 335KB instead of 425KB).
 
 ### Bytecode
 
 Opcodes, line numbers, and strings are used in place. Only constants and function headers are copied to RAM.
-For a script with 60 functions, this reduced the RAM in use after loading from 34KB to 21KB, and the maximum
-while loading from 859KB to 22KB.
+For a script with 60 functions, this reduced the RAM in use after loading from 40KB to 21KB, and the maximum
+while loading from 859KB to 26KB. The names of variables are only read from flash to create error messages.
 
 Bytecode can be any `&'static [u8]` that is aligned to 4 bytes, so it can also be in a separate flash
 partition that is mapped into memory. It must not change while the program is running. Files are created with
@@ -105,7 +104,7 @@ the command line tool:
 
 ```sh
 cargo run -p issimo-luac -- main.lua          # writes main.luac
-cargo run -p issimo-luac -- -s main.lua       # without line numbers, smaller
+cargo run -p issimo-luac -- -s main.lua       # without line numbers and names of variables, smaller
 cargo run -p issimo-luac -- --check main.luac # only verify a file
 ```
 

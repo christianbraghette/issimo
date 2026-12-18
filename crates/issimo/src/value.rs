@@ -1,9 +1,10 @@
 use core::fmt;
 
-use issimo_gc::{Collect, Gc};
+use issimo_gc::{Collect, Finalization, Gc};
 
 use crate::{
-    Callback, Closure, Constant, Function, Integer, Number, String, Table, Thread, UserData,
+    num::display_number, Callback, Closure, Constant, Function, Integer, Number, String, Table,
+    Thread, UserData,
 };
 
 /// The single data type for all Lua variables.
@@ -45,14 +46,14 @@ impl<'gc> Value<'gc> {
 
     /// Returns a proxy object which can display any `Value`.
     ///
-    /// [`Value::Nil`] is printed as "nil", booleans, integers, and numbers are always printed as
-    /// directly as they would be from Rust.
+    /// [`Value::Nil`] is printed as "nil", and booleans and integers as they would be from Rust. Numbers
+    /// have the same format as in PUC-Rio Lua, see [`display_number`].
     ///
     /// [`Value::String`] is printed using the [`String::display_lossy`] method, which displays
     /// strings in a lossy fashion if they are not UTF-8 internally.
     ///
     /// [`Value::Table`]s, [`Value::Function`]s, [`Value::Thread`]s, and [`Value::UserData`]
-    /// are all printed as `"<typename {:p}>"`, where 'typename' is the value returned by
+    /// are all printed as `"typename: {:p}"`, where 'typename' is the value returned by
     /// [`Value::type_name`].
     pub fn display(self) -> impl fmt::Display + 'gc {
         struct ValueDisplay<'gc>(Value<'gc>);
@@ -63,18 +64,18 @@ impl<'gc> Value<'gc> {
                     Value::Nil => write!(fmt, "nil"),
                     Value::Boolean(b) => write!(fmt, "{}", b),
                     Value::Integer(i) => write!(fmt, "{}", i),
-                    Value::Number(f) => write!(fmt, "{}", f),
+                    Value::Number(f) => write!(fmt, "{}", display_number(f)),
                     Value::String(s) => write!(fmt, "{}", s.display_lossy()),
-                    Value::Table(t) => write!(fmt, "<table {:p}>", Gc::id(t.into_inner())),
+                    Value::Table(t) => write!(fmt, "table: {:p}", Gc::id(t.into_inner())),
                     Value::Function(Function::Closure(c)) => {
-                        write!(fmt, "<function {:p}>", Gc::id(c.into_inner()))
+                        write!(fmt, "function: {:p}", Gc::id(c.into_inner()))
                     }
                     Value::Function(Function::Callback(c)) => {
-                        write!(fmt, "<function {:p}>", Gc::id(c.into_inner()))
+                        write!(fmt, "function: {:p}", Gc::id(c.into_inner()))
                     }
-                    Value::Thread(t) => write!(fmt, "<thread {:p}>", Gc::id(t.into_inner())),
+                    Value::Thread(t) => write!(fmt, "thread: {:p}", Gc::id(t.into_inner())),
                     Value::UserData(u) => {
-                        write!(fmt, "<userdata {:p}>", Gc::id(u.into_inner()))
+                        write!(fmt, "userdata: {:p}", Gc::id(u.into_inner()))
                     }
                 }
             }
@@ -120,6 +121,19 @@ impl<'gc> Value<'gc> {
         ShallowDebug(self)
     }
 
+    /// The identity of an object, which does not change as long as it exists.
+    pub(crate) fn object_id(self) -> Option<*const ()> {
+        Some(match self {
+            Value::Nil | Value::Boolean(_) | Value::Integer(_) | Value::Number(_) => return None,
+            Value::String(s) => Gc::id(s.into_inner()),
+            Value::Table(t) => Gc::id(t.into_inner()),
+            Value::Function(Function::Closure(c)) => Gc::id(c.into_inner()),
+            Value::Function(Function::Callback(c)) => Gc::id(c.into_inner()),
+            Value::Thread(t) => Gc::id(t.into_inner()),
+            Value::UserData(u) => Gc::id(u.into_inner()),
+        })
+    }
+
     pub fn is_nil(self) -> bool {
         matches!(self, Value::Nil)
     }
@@ -131,6 +145,36 @@ impl<'gc> Value<'gc> {
             Value::Boolean(false) => false,
             _ => true,
         }
+    }
+
+    /// Whether this is an object that is going to be freed by the current garbage collection.
+    pub(crate) fn is_dead(self, fc: &Finalization<'gc>) -> bool {
+        match self {
+            Value::Nil | Value::Boolean(_) | Value::Integer(_) | Value::Number(_) => false,
+            Value::String(s) => Gc::is_dead(fc, s.into_inner()),
+            Value::Table(t) => Gc::is_dead(fc, t.into_inner()),
+            Value::Function(Function::Closure(c)) => Gc::is_dead(fc, c.into_inner()),
+            Value::Function(Function::Callback(c)) => Gc::is_dead(fc, c.into_inner()),
+            Value::Thread(t) => Gc::is_dead(fc, t.into_inner()),
+            Value::UserData(u) => Gc::is_dead(fc, u.into_inner()),
+        }
+    }
+
+    /// Keep this object alive. Returns false if it already is.
+    pub(crate) fn resurrect(self, fc: &Finalization<'gc>) -> bool {
+        if !self.is_dead(fc) {
+            return false;
+        }
+        match self {
+            Value::Nil | Value::Boolean(_) | Value::Integer(_) | Value::Number(_) => {}
+            Value::String(s) => Gc::resurrect(fc, s.into_inner()),
+            Value::Table(t) => Gc::resurrect(fc, t.into_inner()),
+            Value::Function(Function::Closure(c)) => Gc::resurrect(fc, c.into_inner()),
+            Value::Function(Function::Callback(c)) => Gc::resurrect(fc, c.into_inner()),
+            Value::Thread(t) => Gc::resurrect(fc, t.into_inner()),
+            Value::UserData(u) => Gc::resurrect(fc, u.into_inner()),
+        }
+        true
     }
 
     /// Converts value to either a Number or an Integer, if possible.
@@ -157,7 +201,7 @@ impl<'gc> Value<'gc> {
     pub fn into_string(self, ctx: crate::Context<'gc>) -> Option<String<'gc>> {
         match self {
             Value::Integer(i) => Some(intern_display(ctx, i)),
-            Value::Number(n) => Some(intern_display(ctx, n)),
+            Value::Number(n) => Some(intern_display(ctx, display_number(n))),
             Value::String(s) => Some(s),
             _ => None,
         }

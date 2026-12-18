@@ -2,6 +2,7 @@ use alloc::format;
 use core::{
     cell::RefMut,
     hash::{Hash, Hasher},
+    pin::Pin,
 };
 
 use allocator_api2::vec;
@@ -18,12 +19,12 @@ use crate::{
     fuel::count_fuel,
     meta_ops,
     table::TableError,
-    types::{RegisterIndex, VarCount},
-    BoxSequence, Callback, Closure, Context, Error, FromMultiValue, Fuel, Function, IntoMultiValue,
-    String, Table, UserData, Value,
+    types::{ConstantIndex16, RegisterIndex, VarCount},
+    BoxSequence, Callback, Closure, Context, Error, Execution, FromMultiValue, Fuel, Function,
+    IntoMultiValue, IntoValue, Sequence, SequencePoll, Stack, Value,
 };
 
-use super::VMError;
+use super::{debug::string_error, VMError};
 
 /// The current state of a [`Thread`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +65,22 @@ pub type ThreadInner<'gc> = RefLock<ThreadState<'gc>>;
 #[collect(no_drop)]
 pub struct Thread<'gc>(Gc<'gc, RefLock<ThreadState<'gc>>>);
 
+/// Continues to unwind an error after calling a `__close` metamethod, which may also replace the error.
+#[derive(Collect)]
+#[collect(no_drop)]
+pub(super) struct CloseWithError<'gc>(pub(super) Option<Error<'gc>>);
+
+impl<'gc> Sequence<'gc> for CloseWithError<'gc> {
+    fn poll(
+        mut self: Pin<&mut Self>,
+        _ctx: Context<'gc>,
+        _exec: Execution<'gc, '_>,
+        _stack: Stack<'gc, '_>,
+    ) -> Result<SequencePoll<'gc>, Error<'gc>> {
+        Err(self.0.take().expect("sequence has already finished"))
+    }
+}
+
 impl<'gc> PartialEq for Thread<'gc> {
     fn eq(&self, other: &Thread<'gc>) -> bool {
         Gc::ptr_eq(self.0, other.0)
@@ -86,6 +103,7 @@ impl<'gc> Thread<'gc> {
                 frames: vec::Vec::new_in(MetricsAlloc::new(&ctx)),
                 stack: vec::Vec::new_in(MetricsAlloc::new(&ctx)),
                 open_upvalues: vec::Vec::new_in(MetricsAlloc::new(&ctx)),
+                to_close: vec::Vec::new_in(MetricsAlloc::new(&ctx)),
             }),
         );
         ctx.finalizers().register_thread(&ctx, p);
@@ -198,6 +216,12 @@ impl<'gc> Thread<'gc> {
         Ok(())
     }
 
+    /// Take the next variable that has to be closed before resetting a suspended thread, beginning with the
+    /// last one.
+    pub(crate) fn pop_to_close(self, mc: &Mutation<'gc>) -> Option<Value<'gc>> {
+        self.0.try_borrow_mut(mc).ok()?.pop_to_close(0)
+    }
+
     /// If this thread is in any other mode than `Running`, reset the thread completely and restore
     /// it to the `Stopped` state.
     pub fn reset(self, mc: &Mutation<'gc>) -> Result<(), BadThreadMode> {
@@ -217,11 +241,12 @@ impl<'gc> Thread<'gc> {
     /// the actual value that it is pointing to.
     ///
     /// Because open upvalues keep a *weak* pointer to their parent thread, their target values will
-    /// not be properly marked as live until until they are manually marked with this method.
+    /// not be properly marked as live until until they are manually marked with this method. Returns true if
+    /// there was any value that was not already live.
     pub(crate) fn resurrect_live_upvalues(
         self,
         fc: &Finalization<'gc>,
-    ) -> Result<(), BadThreadMode> {
+    ) -> Result<bool, BadThreadMode> {
         // If this thread is not dead, then none of the held stack values can be dead, so we don't
         // need to resurrect them.
         if Gc::is_dead(fc, self.0) {
@@ -229,9 +254,9 @@ impl<'gc> Thread<'gc> {
                 found: ThreadMode::Running,
                 expected: None,
             })?;
-            state.resurrect_live_upvalues(fc);
+            return Ok(state.resurrect_live_upvalues(fc));
         }
-        Ok(())
+        Ok(false)
     }
 
     fn check_mode(
@@ -311,6 +336,11 @@ pub(super) enum LuaReturn {
     Normal(VarCount),
     /// Synthetic metamethod call, do the operation specified in MetaReturn.
     Meta(MetaReturn),
+    /// Return all values to the caller of this function.
+    Tail,
+    /// Call of a `__close` metamethod, ignore all values and repeat the instruction. The stack of this frame
+    /// may have a variable size.
+    Close,
 }
 
 #[derive(Debug, Collect)]
@@ -360,6 +390,8 @@ pub struct ThreadState<'gc> {
     pub(super) frames: vec::Vec<Frame<'gc>, MetricsAlloc<'gc>>,
     pub(super) stack: vec::Vec<Value<'gc>, MetricsAlloc<'gc>>,
     pub(super) open_upvalues: vec::Vec<UpValue<'gc>, MetricsAlloc<'gc>>,
+    /// Stack indexes of all variables that have to be closed when they go out of scope, in ascending order.
+    pub(super) to_close: vec::Vec<usize, MetricsAlloc<'gc>>,
 }
 
 impl<'gc> ThreadState<'gc> {
@@ -435,6 +467,47 @@ impl<'gc> ThreadState<'gc> {
         }
     }
 
+    /// Remove a frame because of an error, or first close one of its variables.
+    pub(super) fn unwind_lua_frame(
+        &mut self,
+        ctx: Context<'gc>,
+        frame: Frame<'gc>,
+        err: Error<'gc>,
+    ) {
+        let Frame::Lua { bottom, .. } = frame else {
+            panic!("not a Lua frame");
+        };
+        let Some(value) = self.pop_to_close(bottom) else {
+            self.close_upvalues(&ctx, bottom);
+            self.stack.truncate(bottom);
+            self.frames.push(Frame::Error(err));
+            return;
+        };
+
+        self.frames.push(frame);
+        let function = match meta_ops::close(ctx, value) {
+            Ok(function) => function,
+            Err(err) => {
+                self.frames
+                    .push(Frame::Error(string_error(ctx, format_args!("{err}"))));
+                return;
+            }
+        };
+        if self.reserve_call(&ctx, function, 2).is_err() {
+            self.frames.push(Frame::Error(ctx.memory_error()));
+            return;
+        }
+        let top = self.stack.len();
+        self.stack
+            .extend_from_slice(&[value, err.clone().into_value(ctx)]);
+        self.frames.push(Frame::Sequence {
+            bottom: top,
+            sequence: BoxSequence::new(&ctx, CloseWithError(Some(err))),
+            pending_error: None,
+        });
+        self.push_call(top, function);
+    }
+
     /// Release most of the unused memory. Stacks never shrink by themselves.
     pub(crate) fn shrink(&mut self) {
         fn shrink<T>(vec: &mut vec::Vec<T, MetricsAlloc<'_>>, headroom: usize) {
@@ -446,6 +519,7 @@ impl<'gc> ThreadState<'gc> {
         shrink(&mut self.frames, Self::FRAME_HEADROOM);
         shrink(&mut self.stack, 16);
         shrink(&mut self.open_upvalues, 4);
+        shrink(&mut self.to_close, 0);
     }
 
     /// The index in the stack of the given register, the top frame must be a Lua frame.
@@ -501,7 +575,18 @@ impl<'gc> ThreadState<'gc> {
     ///
     /// `bottom` must be the bottom of the popped, returning frame, and the return values are taken
     /// from the top of the stack starting at `bottom`.
-    pub(super) fn return_to(&mut self, bottom: usize) {
+    pub(super) fn return_to(&mut self, mut bottom: usize) {
+        while let Some(&Frame::Lua {
+            expected_return: Some(LuaReturn::Tail),
+            bottom: frame_bottom,
+            ..
+        }) = self.frames.last()
+        {
+            self.stack.drain(frame_bottom..bottom);
+            self.frames.pop();
+            bottom = frame_bottom;
+        }
+
         match self.frames.last_mut() {
             Some(Frame::Sequence { .. }) => {}
             Some(Frame::Lua {
@@ -544,6 +629,8 @@ impl<'gc> ThreadState<'gc> {
                             }
                         }
                     }
+                    Some(LuaReturn::Close) => self.stack.truncate(bottom),
+                    Some(LuaReturn::Tail) => unreachable!(),
                     None => panic!("no expected return set for returned to lua frame"),
                 }
             }
@@ -605,36 +692,62 @@ impl<'gc> ThreadState<'gc> {
         assert!(self.open_upvalues.is_empty());
         self.stack.clear();
         self.frames.clear();
+        self.to_close.clear();
     }
 
-    fn resurrect_live_upvalues(&self, fc: &Finalization<'gc>) {
+    /// Remove the last variable that has to be closed, if it is at or after the given stack index.
+    pub(super) fn pop_to_close(&mut self, bottom: usize) -> Option<Value<'gc>> {
+        let index = self.to_close.last().copied().filter(|&i| i >= bottom)?;
+        self.to_close.pop();
+        Some(self.stack.get(index).copied().unwrap_or_default())
+    }
+
+    fn resurrect_live_upvalues(&self, fc: &Finalization<'gc>) -> bool {
+        let mut resurrected = false;
         for &upval in &self.open_upvalues {
             if !Gc::is_dead(fc, UpValue::into_inner(upval)) {
                 match upval.get() {
                     UpValueState::Open(open_upvalue) => {
-                        match self
-                            .stack
-                            .get(open_upvalue.stack_index)
-                            .copied()
-                            .unwrap_or_default()
-                        {
-                            Value::String(s) => Gc::resurrect(fc, String::into_inner(s)),
-                            Value::Table(t) => Gc::resurrect(fc, Table::into_inner(t)),
-                            Value::Function(Function::Closure(c)) => {
-                                Gc::resurrect(fc, Closure::into_inner(c))
-                            }
-                            Value::Function(Function::Callback(c)) => {
-                                Gc::resurrect(fc, Callback::into_inner(c))
-                            }
-                            Value::Thread(t) => Gc::resurrect(fc, Thread::into_inner(t)),
-                            Value::UserData(u) => Gc::resurrect(fc, UserData::into_inner(u)),
-                            _ => {}
-                        }
+                        let value = self.stack.get(open_upvalue.stack_index);
+                        resurrected |= value.is_some_and(|v| v.resurrect(fc));
                     }
                     UpValueState::Closed(_) => panic!("upvalue is not open"),
                 }
             }
         }
+        resurrected
+    }
+
+    /// Call the `__gc` metamethod of an object before continuing with a Lua function, if there is any.
+    pub(super) fn call_finalizer(&mut self, ctx: Context<'gc>) {
+        // Registers can't be accessed while there are variable values.
+        let Some(Frame::Lua {
+            is_variable: false, ..
+        }) = self.frames.last()
+        else {
+            return;
+        };
+        let Some((table, function)) = ctx.finalizers().pop_pending(ctx) else {
+            return;
+        };
+        // If there is not enough memory for it then it is never called.
+        if self.reserve_call(&ctx, function, 1).is_err() {
+            return;
+        }
+        if let Some(Frame::Lua {
+            expected_return, ..
+        }) = self.frames.last_mut()
+        {
+            *expected_return = Some(LuaReturn::Meta(MetaReturn::None));
+        }
+        let bottom = self.stack.len();
+        self.stack.push(table.into());
+        self.frames.push(Frame::Sequence {
+            bottom,
+            sequence: ctx.finalizers().run_sequence(&ctx),
+            pending_error: None,
+        });
+        self.push_call(bottom, function);
     }
 }
 
@@ -654,6 +767,75 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
             Some(Frame::Lua { closure, .. }) => *closure,
             _ => panic!("top frame is not lua frame"),
         }
+    }
+
+    /// Close the last variable at or after the given register that has to be closed.
+    ///
+    /// Returns false if there is none. Otherwise this calls its `__close` metamethod, and the current
+    /// instruction will be executed again after it has returned.
+    #[inline]
+    pub(super) fn close_variable(
+        &mut self,
+        ctx: Context<'gc>,
+        first: RegisterIndex,
+    ) -> Result<bool, VMError> {
+        // This is checked for every function call.
+        if self.state.to_close.is_empty() {
+            return Ok(false);
+        }
+        let bottom = self.state.register_index(first);
+        let Some(index) = self.state.to_close.last().copied().filter(|&i| i >= bottom) else {
+            return Ok(false);
+        };
+        let value = self.state.stack.get(index).copied().unwrap_or_default();
+        let function = meta_ops::close(ctx, value);
+        if let Ok(function) = function {
+            // Nothing can be modified before this, as this instruction may be executed again.
+            self.state.reserve_call(&ctx, function, 2)?;
+        }
+        self.state.to_close.pop();
+        let function = function?;
+
+        let Some(Frame::Lua {
+            expected_return,
+            pc,
+            ..
+        }) = self.state.frames.last_mut()
+        else {
+            panic!("top frame is not lua frame");
+        };
+        *expected_return = Some(LuaReturn::Close);
+        *pc -= 1;
+        self.fuel.consume(Self::FUEL_PER_CALL);
+
+        let top = self.state.stack.len();
+        self.state.stack.extend_from_slice(&[value, Value::Nil]);
+        self.state.push_call(top, function);
+        Ok(true)
+    }
+
+    /// Close the variable in the given register when it goes out of scope.
+    pub(super) fn mark_to_close(
+        &mut self,
+        ctx: Context<'gc>,
+        reg: RegisterIndex,
+        name: ConstantIndex16,
+    ) -> Result<(), VMError> {
+        let index = self.state.register_index(reg);
+        let value = self.state.stack[index];
+        if value.to_bool() {
+            if !meta_ops::is_closable(ctx, value) {
+                return Err(VMError::NotClosable(name.0));
+            }
+            allocator_api::try_reserve(&mut self.state.to_close, 1)?;
+            // The compiler always creates these in ascending order. Other bytecode may not, then some of
+            // them are closed early.
+            while self.state.to_close.last().is_some_and(|&i| i >= index) {
+                self.state.to_close.pop();
+            }
+            self.state.to_close.push(index);
+        }
+        Ok(())
     }
 
     /// returns a view of the Lua frame's registers
@@ -841,8 +1023,8 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
     }
 
     /// Calls the function at the given index with a constant number of arguments without
-    /// invalidating the function or its arguments. Returns are placed *after* the function and its
-    /// arguments, and all registers past this are invalidated as normal.
+    /// invalidating the function, its arguments, and the next register after them. Returns are placed after
+    /// those, and all registers past this are invalidated as normal.
     pub(super) fn call_function_keep(
         self,
         ctx: Context<'gc>,
@@ -873,7 +1055,9 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
         let arg_count = arg_count as usize;
 
         let function_index = *base + func.0 as usize;
-        let top = function_index + 1 + arg_count;
+        // This is followed by the value that is closed at the end of the loop.
+        let args_end = function_index + 1 + arg_count;
+        let top = args_end + 1;
 
         *expected_return = Some(LuaReturn::Normal(returns));
 
@@ -883,7 +1067,7 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
         self.state.stack.truncate(top);
         self.state
             .stack
-            .extend_from_within(function_index + 1..function_index + 1 + arg_count);
+            .extend_from_within(function_index + 1..args_end);
 
         self.state.push_call(top, call);
 
@@ -944,13 +1128,24 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
         args: VarCount,
     ) -> Result<(), VMError> {
         // Nothing can be modified before this, as this instruction may be executed again.
-        let call = meta_ops::call(ctx, self.state.stack[self.state.register_index(func)])?;
+        let value = self.state.stack[self.state.register_index(func)];
+        let call = meta_ops::call(ctx, value)?;
+        if self
+            .state
+            .to_close
+            .last()
+            .is_some_and(|&i| i >= self.state.register_index(RegisterIndex(0)))
+        {
+            // The compiler does not create this.
+            return Err(VMError::CloseInTailCall);
+        }
         self.state.reserve_call(&ctx, call, 0)?;
 
         let Some(&mut Frame::Lua {
             bottom,
             base,
             is_variable,
+            ref mut expected_return,
             ..
         }) = self.state.frames.last_mut()
         else {
@@ -969,7 +1164,21 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
             .map(|c| c as usize)
             .unwrap_or(self.state.stack.len() - function_index - 1);
 
+        // Callbacks don't need a frame that could be reused, so keep the current one for error messages. The
+        // callback for a `__call` metamethod calls another function, and must not use any stack space.
+        let keep_frame = matches!(value, Value::Function(Function::Callback(_)));
+        if keep_frame {
+            *expected_return = Some(LuaReturn::Tail);
+        }
+
         self.state.close_upvalues(&ctx, bottom);
+        if keep_frame {
+            self.fuel
+                .consume(count_fuel(Self::FUEL_PER_ITEM, arg_count));
+            self.state.stack.truncate(function_index + 1 + arg_count);
+            self.state.push_call(function_index + 1, call);
+            return Ok(());
+        }
         self.state.frames.pop();
 
         self.fuel

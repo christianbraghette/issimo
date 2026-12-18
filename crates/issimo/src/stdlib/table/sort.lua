@@ -52,6 +52,9 @@ end
 
 local arr, cmp = ...
 local len = #arr
+if len >= math.maxinteger then
+    error("bad argument #1 to 'sort' (array too big)", 2)
+end
 if len < 0 then
     len = 0
 end

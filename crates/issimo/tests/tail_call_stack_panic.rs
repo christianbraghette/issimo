@@ -2,7 +2,7 @@
 
 use std::string::String as StdString;
 
-use issimo::{meta_ops::MetaCallError, Closure, Executor, Lua};
+use issimo::{Closure, Executor, Lua};
 
 const SOURCE: &str = r#"
     -- Purposeful typo of 'tostring'
@@ -24,6 +24,6 @@ fn tail_call_stack_panic() {
 
     assert!(matches!(
         lua.execute::<StdString>(&exec),
-        Err(err) if err.root_cause().downcast_ref::<MetaCallError>().is_some()
+        Err(err) if err.to_string().contains("attempt to call a nil value (global 'tosting')")
     ));
 }

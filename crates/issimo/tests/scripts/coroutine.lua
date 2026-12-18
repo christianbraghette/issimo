@@ -31,7 +31,7 @@ end
 do
     local function test_coroutine()
         coroutine.yield(1)
-        error('test error')
+        error('test error', 0)
     end
 
     local co = coroutine.create(test_coroutine)

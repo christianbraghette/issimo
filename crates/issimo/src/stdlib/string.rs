@@ -1,6 +1,6 @@
 use crate::{
     Callback, CallbackReturn, Context, Error, FromValue, Integer, IntoMultiValue, MemoryError,
-    Stack, String, Table, Value,
+    MetaMethod, Stack, String, Table, Value,
 };
 
 pub fn load_string<'gc>(ctx: Context<'gc>) {
@@ -99,6 +99,13 @@ pub fn load_string<'gc>(ctx: Context<'gc>) {
             return_or_retry(ctx, stack, uppered, string)
         }),
     );
+
+    super::format::load_format(ctx, string);
+    super::search::load_search(ctx, string);
+
+    let metatable = Table::new(&ctx);
+    metatable.set_field(ctx, MetaMethod::Index.name(), string);
+    ctx.set_string_metatable(Some(metatable));
 
     ctx.set_global("string", string);
 }

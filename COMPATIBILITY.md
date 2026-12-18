@@ -7,26 +7,28 @@ with `Context::set_global`, or `Table::set_field` for an existing library like `
 
 ## Language
 
-Available: closures, proper tail calls, varargs, coroutines, `goto`, integer division and bitwise operators,
-`_ENV`, and `<const>` variables.
+The whole language is available: closures, proper tail calls, varargs, coroutines, `goto`, integer division and
+bitwise operators, `_ENV`, and variables with the attributes `<const>` and `<close>`.
 
-Metamethods: `__index`, `__newindex`, `__call`, `__len`, `__eq`, `__lt`, `__le`, `__concat`, `__pairs`,
-`__tostring`, and all arithmetic and bitwise operators.
-
-Not available:
-
-  * `<close>` variables and `__close`, which are a compile error.
-  * Finalizers (`__gc`) and weak tables (`__mode`), these fields have no effect.
-  * `__metatable` and `__name`, these fields have no effect.
-  * Methods of strings, like `s:len()`. Use `string.len(s)`.
+All metamethods work, including `__close`, `__gc`, `__mode`, `__name`, and `__metatable`. Strings have methods, like
+`s:upper()`.
 
 Different:
 
-  * **Numbers:** integers have 32 bits, and floats are single precision. `2147483648` is a float.
-  * **Float output:** floats without a fractional part are printed without `.0`, so `print(3.0)` writes `3`. Use
-    `math.type` to tell them apart. Large floats are never printed with an exponent.
-  * **Error messages:** the text is different, and does not contain the position in the source code. There are
-    no stack traces.
+  * **Numbers:** integers have 32 bits, and floats are single precision. `2147483648` is a float. This is the same
+    as with `LUA_32BITS`.
+  * **Deep recursion:** there is no "stack overflow" error. Recursion only ends when there is no more memory, with
+    the error "not enough memory".
+  * **`__gc`:** finalizers only run while there is Lua code running, so they are not called when the `Lua` instance is
+    dropped. They only work for tables, the type of a Rust userdata can implement `Drop` instead.
+  * **`__mode`:** like `__gc`, this field has to be in the metatable when `setmetatable` is called.
+  * **Error messages:** messages of runtime errors are the same, like `main.lua:12: attempt to index a nil value (field
+    'x')`. Syntax errors have the same form, but the text can be different. If an expression has multiple lines, the
+    position is the line where the statement starts.
+  * **Rust errors:** errors that are created by the Rust code of the firmware are userdata, not strings. Use
+    `tostring` to get the message.
+  * **Yielding:** `coroutine.yield` works everywhere, also inside of metamethods, iterators, and callbacks. Yielding
+    from the main coroutine returns control to the firmware, and is not an error.
   * **Tables:** the order of iteration is different. `#t` is always a valid border, but if the table has holes it
     may be another one than in PUC-Rio Lua.
   * **Bytecode:** it has its own format, and can't be exchanged with `luac` of PUC-Rio Lua.
@@ -38,26 +40,18 @@ in PUC-Rio Lua.
 
 ### Base
 
-`assert`, `collectgarbage`, `error`, `getmetatable`, `ipairs`, `next`, `pairs`, `pcall`, `print`, `rawget`,
-`rawlen`, `rawset`, `select`, `setmetatable`, `tonumber`, `tostring`, `type`, `_VERSION`
-
 | Function            | Difference                                                                        |
 | ------------------- | --------------------------------------------------------------------------------- |
-| `collectgarbage`    | Only `collectgarbage("count")` works. Without arguments it does nothing, all other options are an error |
-| `error`             | The second argument, `level`, is ignored. The position is never added             |
-| `getmetatable`      | Only accepts tables, everything else is an error                                  |
-| `ipairs`, `pairs`   | Return two values instead of three. This makes no difference in a `for` loop      |
+| `collectgarbage`    | `"stop"`, `"restart"`, and changing the mode have no effect, only the firmware can configure the garbage collector. `"step"` always does a full collection |
+| `load`              | Only available with the `compiler` feature, and only for source code              |
 | `print`             | Only available after the firmware has called `Lua::load_print`                    |
-| `rawlen`            | Only accepts tables, not strings                                                  |
-| `_VERSION`          | Is `"issimo"`                                                                    |
 
-Missing: `dofile`, `load`, `loadfile`, `rawequal`, `require`, `warn`, `xpcall`, `_G`
+Missing: `dofile`, `loadfile`, `require`, `warn`
 
 ### `coroutine`
 
-`create`, `resume`, `running`, `status`, `yield`
-
-Missing: `close`, `isyieldable`, `wrap`
+Everything is available. `coroutine.close` calls `__close` metamethods in the coroutine that has called it. For a
+coroutine that has already failed, it returns `true` and not the error.
 
 There are two additional functions, which do not exist in PUC-Rio Lua:
 
@@ -68,9 +62,11 @@ There are two additional functions, which do not exist in PUC-Rio Lua:
 
 ### `string`
 
-`byte`, `char`, `len`, `lower`, `reverse`, `sub`, `upper`
+`byte`, `char`, `find`, `format`, `gmatch`, `gsub`, `len`, `lower`, `match`, `rep`, `reverse`, `sub`, `upper`
 
-Missing: `dump`, `find`, `format`, `gmatch`, `gsub`, `match`, `pack`, `packsize`, `rep`, `unpack`
+Missing: `dump`, `pack`, `packsize`, `unpack`
+
+Patterns can be paused like any other code, and there is no limit for their complexity.
 
 ### `table`
 
@@ -79,7 +75,7 @@ Missing: `dump`, `find`, `format`, `gmatch`, `gsub`, `match`, `pack`, `packsize`
 | Function       | Difference                                                                             |
 | -------------- | -------------------------------------------------------------------------------------- |
 | `table.concat` | Also uses the `__concat` metamethod                                                    |
-| `table.sort`   | Is a merge sort, so it needs additional memory                                         |
+| `table.sort`   | Is a merge sort, so it needs additional memory. There is no error for an invalid order function |
 | `table.unpack` | Returns at most 1000000 values                                                         |
 
 ### `math`
@@ -96,4 +92,4 @@ firmware should provide its own functions for files, time, and similar things.
 
   * The C API of PUC-Rio Lua, and loading libraries written in C.
   * Hooks and most other parts of the `debug` library, because the VM works differently.
-  * Identical error messages, iteration order of tables, and details of garbage collection.
+  * Identical syntax errors, iteration order of tables, and details of garbage collection.

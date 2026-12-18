@@ -8,10 +8,12 @@ use issimo_gc::{lock::Lock, metrics::MemoryError, Collect, Gc, GcVec, Mutation, 
 use thiserror::Error;
 
 use crate::{
-    bytecode::{Bytecode, BytecodeError},
+    bytecode::{Bytecode, BytecodeError, StaticNames},
     opcode::OpCode,
     thread::OpenUpValue,
-    types::{FunctionRef, OpCodeLine, UpValueDescriptor},
+    types::{
+        FunctionRef, LocalVariable, OpCodeLine, RegisterIndex, UpValueDescriptor, UpValueIndex,
+    },
     Constant, Context, String, Table, Value,
 };
 #[cfg(feature = "compiler")]
@@ -62,6 +64,52 @@ impl<'gc, T: Copy> Deref for ProtoSlice<'gc, T> {
     }
 }
 
+/// The names of local variables and upvalues, which are only used by error messages.
+#[derive(Debug, Copy, Clone, Collect)]
+#[collect(no_drop)]
+pub enum VariableNames<'gc> {
+    /// They have been stripped.
+    None,
+    Heap(Gc<'gc, HeapNames<'gc>>),
+    Static(#[collect(require_static)] StaticNames),
+}
+
+#[derive(Debug, Collect)]
+#[collect(no_drop)]
+pub struct HeapNames<'gc> {
+    pub locals: GcVec<'gc, LocalVariable<String<'gc>>>,
+    pub upvalues: GcVec<'gc, String<'gc>>,
+}
+
+impl<'gc> VariableNames<'gc> {
+    /// The local variable that is stored in a register when executing the given opcode.
+    pub fn local(&self, register: RegisterIndex, opcode: usize) -> Option<&'gc [u8]> {
+        match self {
+            Self::None => None,
+            Self::Heap(names) => Gc::as_ref(*names)
+                .locals
+                .iter()
+                .rev()
+                .find(|l| {
+                    l.register == register && (l.start as usize..l.end as usize).contains(&opcode)
+                })
+                .map(|l| l.name.as_bytes()),
+            Self::Static(names) => names.local(register, opcode),
+        }
+    }
+
+    pub fn upvalue(&self, index: UpValueIndex) -> Option<&'gc [u8]> {
+        match self {
+            Self::None => None,
+            Self::Heap(names) => Gc::as_ref(*names)
+                .upvalues
+                .get(index.0 as usize)
+                .map(|name| name.as_bytes()),
+            Self::Static(names) => names.upvalue(index),
+        }
+    }
+}
+
 /// A compiled Lua function.
 ///
 /// In Lua jargon, a "prototype" is only executable code, it has none of its "upvalues" set and
@@ -82,6 +130,7 @@ pub struct FunctionPrototype<'gc> {
     pub opcode_line_numbers: ProtoSlice<'gc, OpCodeLine>,
     pub upvalues: GcVec<'gc, UpValueDescriptor>,
     pub prototypes: GcVec<'gc, Gc<'gc, FunctionPrototype<'gc>>>,
+    pub names: VariableNames<'gc>,
 }
 
 impl<'gc> FunctionPrototype<'gc> {
@@ -147,6 +196,21 @@ impl<'gc> FunctionPrototype<'gc> {
                 )),
                 upvalues: GcVec::from_slice(mc, &cf.upvalues),
                 prototypes,
+                names: VariableNames::Heap(Gc::new(
+                    mc,
+                    HeapNames {
+                        locals: GcVec::from_iter(
+                            mc,
+                            cf.locals.iter().map(|l| LocalVariable {
+                                name: map_string(&l.name),
+                                register: l.register,
+                                start: l.start,
+                                end: l.end,
+                            }),
+                        ),
+                        upvalues: GcVec::from_iter(mc, cf.upvalue_names.iter().map(map_string)),
+                    },
+                )),
             }
         }
 

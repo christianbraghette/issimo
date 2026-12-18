@@ -1,5 +1,12 @@
 use crate::{types::LineNumber, Integer, Number};
-use alloc::{borrow::ToOwned, boxed::Box, format, string::String, vec, vec::Vec};
+use alloc::{
+    borrow::ToOwned,
+    boxed::Box,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
 use core::{fmt, ops};
 
 use thiserror::Error;
@@ -319,25 +326,28 @@ pub enum RecordKey<S> {
 
 #[derive(Debug, Error)]
 pub enum ParseErrorKind {
-    #[error("found {unexpected:?}, expected {expected:?}")]
+    #[error("{expected} expected near '{unexpected}'")]
     Unexpected {
         unexpected: String,
         expected: String,
     },
-    #[error(
-        "unexpected end of token stream{}",
-        .expected.as_ref().map(|e| format!(", expected {e}")).unwrap_or_default()
-    )]
+    #[error("{} near <eof>", .expected.as_ref().map(|e| format!("{e} expected")).unwrap_or("unexpected symbol".into()))]
     EndOfStream { expected: Option<String> },
-    #[error("cannot assign to expression")]
-    AssignToExpression,
-    #[error("expression is not a statement")]
-    ExpressionNotStatement,
+    #[error("{expected} expected{opening} near {near}")]
+    Unmatched {
+        expected: String,
+        opening: String,
+        near: String,
+    },
+    #[error("unexpected symbol near '{0}'")]
+    UnexpectedSymbol(String),
+    #[error("syntax error near {0}")]
+    SyntaxError(String),
     #[error("too many nested blocks, functions or expressions")]
     NestingLimit,
-    #[error("lexer error")]
+    #[error("{0}")]
     LexError(#[from] LexError),
-    #[error("invalid attribute {0:?}")]
+    #[error("unknown attribute '{0}'")]
     InvalidAttribute(String),
 }
 
@@ -388,10 +398,13 @@ struct Parser<'a, S: StringInterner> {
 impl<S: StringInterner> Parser<'_, S> {
     fn parse_chunk(&mut self) -> Result<Chunk<S::String>, ParseError> {
         let block = self.parse_block()?;
-        if !self.look_ahead(0)?.is_none() {
+        if let Some(next) = self.look_ahead(0)? {
             Err(ParseError {
-                kind: ParseErrorKind::EndOfStream { expected: None },
-                line_number: self.lexer.line_number(),
+                kind: ParseErrorKind::Unexpected {
+                    unexpected: next.inner.to_string(),
+                    expected: "'<eof>'".to_owned(),
+                },
+                line_number: next.line_number,
             })
         } else {
             Ok(Chunk { block })
@@ -452,9 +465,9 @@ impl<S: StringInterner> Parser<'_, S> {
             Token::If => Statement::If(self.parse_if_statement()?),
             Token::While => Statement::While(self.parse_while_statement()?),
             Token::Do => {
-                self.take_next()?;
+                let opening = self.take_next()?.line_number;
                 let statement = Statement::Do(self.parse_block()?);
-                self.expect_next(Token::End)?;
+                self.expect_match(Token::End, Token::Do, opening)?;
                 statement
             }
             Token::For => Statement::For(self.parse_for_statement()?),
@@ -501,7 +514,7 @@ impl<S: StringInterner> Parser<'_, S> {
 
     #[inline(never)]
     fn parse_if_statement(&mut self) -> Result<IfStatement<S::String>, ParseError> {
-        self.expect_next(Token::If)?;
+        let opening = self.expect_next(Token::If)?;
         let if_cond = self.parse_expression()?;
         self.expect_next(Token::Then)?;
         let if_block = self.parse_block()?;
@@ -522,7 +535,7 @@ impl<S: StringInterner> Parser<'_, S> {
             None
         };
 
-        self.expect_next(Token::End)?;
+        self.expect_match(Token::End, Token::If, opening)?;
 
         Ok(IfStatement {
             if_part: (if_cond, if_block),
@@ -533,18 +546,18 @@ impl<S: StringInterner> Parser<'_, S> {
 
     #[inline(never)]
     fn parse_while_statement(&mut self) -> Result<WhileStatement<S::String>, ParseError> {
-        self.expect_next(Token::While)?;
+        let opening = self.expect_next(Token::While)?;
         let condition = self.parse_expression()?;
         self.expect_next(Token::Do)?;
         let block = self.parse_block()?;
-        self.expect_next(Token::End)?;
+        self.expect_match(Token::End, Token::While, opening)?;
 
         Ok(WhileStatement { condition, block })
     }
 
     #[inline(never)]
     fn parse_for_statement(&mut self) -> Result<ForStatement<S::String>, ParseError> {
-        self.expect_next(Token::For)?;
+        let opening = self.expect_next(Token::For)?;
         let name = self.expect_name()?.inner;
 
         let next = self.get_next()?;
@@ -563,7 +576,7 @@ impl<S: StringInterner> Parser<'_, S> {
 
                 self.expect_next(Token::Do)?;
                 let body = self.parse_block()?;
-                self.expect_next(Token::End)?;
+                self.expect_match(Token::End, Token::For, opening)?;
 
                 Ok(ForStatement::Numeric {
                     name,
@@ -586,7 +599,7 @@ impl<S: StringInterner> Parser<'_, S> {
 
                 self.expect_next(Token::Do)?;
                 let body = self.parse_block()?;
-                self.expect_next(Token::End)?;
+                self.expect_match(Token::End, Token::For, opening)?;
 
                 Ok(ForStatement::Generic {
                     names,
@@ -597,7 +610,7 @@ impl<S: StringInterner> Parser<'_, S> {
 
             token => Err(ParseError {
                 kind: ParseErrorKind::Unexpected {
-                    unexpected: format!("{:?}", token),
+                    unexpected: token.to_string(),
                     expected: "'=' or 'in'".to_owned(),
                 },
                 line_number: next.line_number,
@@ -607,9 +620,9 @@ impl<S: StringInterner> Parser<'_, S> {
 
     #[inline(never)]
     fn parse_repeat_statement(&mut self) -> Result<RepeatStatement<S::String>, ParseError> {
-        self.expect_next(Token::Repeat)?;
+        let opening = self.expect_next(Token::Repeat)?;
         let body = self.parse_block()?;
-        self.expect_next(Token::Until)?;
+        self.expect_match(Token::Until, Token::Repeat, opening)?;
         let until = self.parse_expression()?;
         Ok(RepeatStatement { body, until })
     }
@@ -721,10 +734,6 @@ impl<S: StringInterner> Parser<'_, S> {
     #[inline(never)]
     fn parse_expression_statement(&mut self) -> Result<Statement<S::String>, ParseError> {
         let mut suffixed_expression = self.parse_suffixed_expression()?;
-        let line_number = self
-            .look_ahead(0)?
-            .map(|t| t.line_number)
-            .unwrap_or_else(|| self.lexer.line_number());
         if self.check_ahead(0, Token::Assign)? || self.check_ahead(0, Token::Comma)? {
             let mut targets = Vec::new();
             loop {
@@ -734,21 +743,13 @@ impl<S: StringInterner> Parser<'_, S> {
                             AssignmentTarget::Field(suffixed_expression, field_suffix)
                         }
                         SuffixPart::Call(_) => {
-                            return Err(ParseError {
-                                kind: ParseErrorKind::AssignToExpression,
-                                line_number,
-                            });
+                            return Err(self.syntax_error());
                         }
                     }
                 } else {
                     match suffixed_expression.primary {
                         PrimaryExpression::Name(name) => AssignmentTarget::Name(name),
-                        _ => {
-                            return Err(ParseError {
-                                kind: ParseErrorKind::AssignToExpression,
-                                line_number,
-                            })
-                        }
+                        _ => return Err(self.syntax_error()),
                     }
                 };
                 targets.push(assignment_target);
@@ -776,16 +777,10 @@ impl<S: StringInterner> Parser<'_, S> {
                         call: call_suffix,
                     }))
                 }
-                SuffixPart::Field(_) => Err(ParseError {
-                    kind: ParseErrorKind::ExpressionNotStatement,
-                    line_number,
-                }),
+                SuffixPart::Field(_) => Err(self.syntax_error()),
             }
         } else {
-            Err(ParseError {
-                kind: ParseErrorKind::ExpressionNotStatement,
-                line_number,
-            })
+            Err(self.syntax_error())
         }
     }
 
@@ -885,7 +880,7 @@ impl<S: StringInterner> Parser<'_, S> {
         match next.inner {
             Token::LeftParen => {
                 let expr = self.parse_expression()?;
-                self.expect_next(Token::RightParen)?;
+                self.expect_match(Token::RightParen, Token::LeftParen, next.line_number)?;
                 self.set_height(self.height + 1)?;
                 Ok(PrimaryExpression::GroupedExpression(expr))
             }
@@ -894,10 +889,7 @@ impl<S: StringInterner> Parser<'_, S> {
                 Ok(PrimaryExpression::Name(n))
             }
             token => Err(ParseError {
-                kind: ParseErrorKind::Unexpected {
-                    unexpected: format!("{:?}", token),
-                    expected: "grouped expression or name".to_owned(),
-                },
+                kind: ParseErrorKind::UnexpectedSymbol(token.to_string()),
                 line_number: next.line_number,
             }),
         }
@@ -918,7 +910,7 @@ impl<S: StringInterner> Parser<'_, S> {
             }
             token => Err(ParseError {
                 kind: ParseErrorKind::Unexpected {
-                    unexpected: format!("{:?}", token),
+                    unexpected: token.to_string(),
                     expected: "field or suffix".to_owned(),
                 },
                 line_number: next.line_number,
@@ -941,13 +933,13 @@ impl<S: StringInterner> Parser<'_, S> {
         let next = self.get_next()?;
         let args = match &next.inner {
             Token::LeftParen => {
-                self.take_next()?;
+                let opening = self.take_next()?.line_number;
                 let args = if !matches!(**self.get_next()?, Token::RightParen) {
                     self.parse_expression_list()?
                 } else {
                     Vec::new()
                 };
-                self.expect_next(Token::RightParen)?;
+                self.expect_match(Token::RightParen, Token::LeftParen, opening)?;
                 args
             }
             Token::LeftBrace => vec![Expression {
@@ -965,7 +957,7 @@ impl<S: StringInterner> Parser<'_, S> {
             token => {
                 return Err(ParseError {
                     kind: ParseErrorKind::Unexpected {
-                        unexpected: format!("{:?}", token),
+                        unexpected: token.to_string(),
                         expected: "function arguments".to_owned(),
                     },
                     line_number: next.line_number,
@@ -991,7 +983,7 @@ impl<S: StringInterner> Parser<'_, S> {
             }
             token => Err(ParseError {
                 kind: ParseErrorKind::Unexpected {
-                    unexpected: format!("{:?}", token),
+                    unexpected: token.to_string(),
                     expected: "expression suffix".to_owned(),
                 },
                 line_number: next.line_number,
@@ -1023,7 +1015,7 @@ impl<S: StringInterner> Parser<'_, S> {
 
     #[inline(never)]
     fn parse_function_definition(&mut self) -> Result<FunctionDefinition<S::String>, ParseError> {
-        self.expect_next(Token::LeftParen)?;
+        let opening = self.expect_next(Token::LeftParen)?;
 
         let mut parameters = Vec::new();
         let mut has_varargs = false;
@@ -1039,8 +1031,8 @@ impl<S: StringInterner> Parser<'_, S> {
                     token => {
                         return Err(ParseError {
                             kind: ParseErrorKind::Unexpected {
-                                unexpected: format!("{:?}", token),
-                                expected: "parameter name or '...'".to_owned(),
+                                unexpected: token.to_string(),
+                                expected: "<name>".to_owned(),
                             },
                             line_number: next.line_number,
                         });
@@ -1056,7 +1048,7 @@ impl<S: StringInterner> Parser<'_, S> {
         self.expect_next(Token::RightParen)?;
 
         let body = self.parse_block()?;
-        self.expect_next(Token::End)?;
+        self.expect_match(Token::End, Token::Function, opening)?;
 
         self.height = 0;
         Ok(FunctionDefinition {
@@ -1070,7 +1062,7 @@ impl<S: StringInterner> Parser<'_, S> {
     fn parse_table_constructor(&mut self) -> Result<TableConstructor<S::String>, ParseError> {
         self.enter_nested()?;
 
-        self.expect_next(Token::LeftBrace)?;
+        let opening = self.expect_next(Token::LeftBrace)?;
         let mut fields = Vec::new();
         let mut height = 0;
         loop {
@@ -1086,7 +1078,7 @@ impl<S: StringInterner> Parser<'_, S> {
                 _ => break,
             }
         }
-        self.expect_next(Token::RightBrace)?;
+        self.expect_match(Token::RightBrace, Token::LeftBrace, opening)?;
         self.nesting -= 1;
         self.set_height(height + 1)?;
         Ok(TableConstructor { fields })
@@ -1157,7 +1149,7 @@ impl<S: StringInterner> Parser<'_, S> {
         if self.read_buffer.is_empty() {
             Err(ParseError {
                 kind: ParseErrorKind::EndOfStream {
-                    expected: Some(format!("{:?}", token)),
+                    expected: Some(format!("'{token}'")),
                 },
                 line_number: self.lexer.line_number(),
             })
@@ -1168,12 +1160,59 @@ impl<S: StringInterner> Parser<'_, S> {
             } else {
                 Err(ParseError {
                     kind: ParseErrorKind::Unexpected {
-                        unexpected: format!("{:?}", next_token.inner),
-                        expected: format!("{:?}", token),
+                        unexpected: next_token.inner.to_string(),
+                        expected: format!("'{token}'"),
                     },
                     line_number: next_token.line_number,
                 })
             }
+        }
+    }
+
+    // Consumes the token that ends a construct which has been started by `opening`, as in `expect_next`.
+    fn expect_match(
+        &mut self,
+        token: Token<S::String>,
+        opening: Token<S::String>,
+        opening_line: LineNumber,
+    ) -> Result<(), ParseError> {
+        match self.expect_next(token) {
+            Ok(_) => Ok(()),
+            Err(mut err) => {
+                let (expected, near) = match err.kind {
+                    ParseErrorKind::Unexpected {
+                        expected,
+                        unexpected,
+                    } => (expected, format!("'{unexpected}'")),
+                    ParseErrorKind::EndOfStream {
+                        expected: Some(expected),
+                    } => (expected, "<eof>".to_owned()),
+                    _ => return Err(err),
+                };
+                err.kind = ParseErrorKind::Unmatched {
+                    expected,
+                    opening: if err.line_number == opening_line {
+                        String::new()
+                    } else {
+                        format!(" (to close '{opening}' at line {opening_line})")
+                    },
+                    near,
+                };
+                Err(err)
+            }
+        }
+    }
+
+    // An error at the next token.
+    fn syntax_error(&mut self) -> ParseError {
+        let (near, line_number) = match self.look_ahead(0) {
+            Ok(Some(token)) => (format!("'{}'", token.inner), token.line_number),
+            Ok(None) => ("<eof>".to_owned(), self.lexer.line_number()),
+            Err(err) => return err,
+        };
+        ParseError {
+            kind: ParseErrorKind::SyntaxError(near),
+            line_number,
         }
     }
 
@@ -1183,7 +1222,7 @@ impl<S: StringInterner> Parser<'_, S> {
         if self.read_buffer.is_empty() {
             Err(ParseError {
                 kind: ParseErrorKind::EndOfStream {
-                    expected: Some("name".to_owned()),
+                    expected: Some("<name>".to_owned()),
                 },
                 line_number: self.lexer.line_number(),
             })
@@ -1192,8 +1231,8 @@ impl<S: StringInterner> Parser<'_, S> {
                 Token::Name(name) => Ok(name),
                 token => Err(ParseError {
                     kind: ParseErrorKind::Unexpected {
-                        unexpected: format!("{:?}", token),
-                        expected: "name".to_owned(),
+                        unexpected: token.to_string(),
+                        expected: "<name>".to_owned(),
                     },
                     line_number: self.lexer.line_number(),
                 }),
@@ -1216,7 +1255,7 @@ impl<S: StringInterner> Parser<'_, S> {
                 Token::String(string) => Ok(string),
                 token => Err(ParseError {
                     kind: ParseErrorKind::Unexpected {
-                        unexpected: format!("{:?}", token),
+                        unexpected: token.to_string(),
                         expected: "string".to_owned(),
                     },
                     line_number: self.lexer.line_number(),

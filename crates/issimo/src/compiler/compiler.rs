@@ -1,4 +1,10 @@
-use alloc::{boxed::Box, collections::VecDeque, vec, vec::Vec};
+use alloc::{
+    boxed::Box,
+    collections::VecDeque,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
 use core::{iter, mem};
 
 use hashbrown::hash_map;
@@ -8,9 +14,10 @@ use thiserror::Error;
 use crate::{
     constant::IdenticalConstant,
     opcode::{OpCode, Operation, RCIndex},
+    string_utils::display_utf8_lossy,
     types::{
-        ConstantIndex16, ConstantIndex8, FunctionRef, LineNumber, OpCodeLine, Opt254,
-        PrototypeIndex, RegisterIndex, UpValueDescriptor, UpValueIndex, VarCount,
+        ConstantIndex16, ConstantIndex8, FunctionRef, LineNumber, LocalVariable, OpCodeLine,
+        Opt254, PrototypeIndex, RegisterIndex, UpValueDescriptor, UpValueIndex, VarCount,
     },
     Constant,
 };
@@ -33,7 +40,7 @@ use super::{
     HashMap, StringInterner,
 };
 
-#[derive(Debug, Copy, Clone, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum CompileErrorKind {
     #[error("insufficient available registers")]
     Registers,
@@ -45,23 +52,23 @@ pub enum CompileErrorKind {
     Functions,
     #[error("too many constants")]
     Constants,
-    #[error("label defined multiple times")]
-    DuplicateLabel,
-    #[error("goto target label not found")]
-    GotoInvalid,
-    #[error("jump into scope of new local variable")]
-    JumpLocal,
+    #[error("label '{0}' already defined on line {1}")]
+    DuplicateLabel(String, LineNumber),
+    #[error("no visible label '{0}' for goto at line {1}")]
+    GotoInvalid(String, LineNumber),
+    #[error("break outside a loop at line {0}")]
+    BreakInvalid(LineNumber),
+    #[error("<goto {0}> at line {1} jumps into the scope of local '{2}'")]
+    JumpLocal(String, LineNumber, String),
     #[error("jump offset overflow")]
     JumpOverflow,
-    #[error("cannot assign to a const variable")]
-    AssignToConst,
+    #[error("attempt to assign to const variable '{0}'")]
+    AssignToConst(String),
     #[error("multiple to-be-closed variables in local list")]
     MultipleClose,
-    #[error("close attribute currently unsupported")]
-    CloseUnsupported,
 }
 
-#[derive(Debug, Copy, Clone, Error)]
+#[derive(Debug, Clone, Error)]
 #[error("compiler error at line {line_number}: {kind}")]
 pub struct CompileError {
     pub kind: CompileErrorKind,
@@ -82,6 +89,9 @@ pub struct CompiledPrototype<S> {
     /// Stored in sorted opcode index order with redundant entries removed.
     pub opcode_line_numbers: Vec<OpCodeLine>,
     pub upvalues: Vec<UpValueDescriptor>,
+    /// The names of all local variables and upvalues, only used by error messages.
+    pub locals: Vec<LocalVariable<S>>,
+    pub upvalue_names: Vec<S>,
     pub prototypes: Vec<Box<CompiledPrototype<S>>>,
 }
 
@@ -104,6 +114,17 @@ impl<S> CompiledPrototype<S> {
                 opcodes: this.opcodes,
                 opcode_line_numbers: this.opcode_line_numbers,
                 upvalues: this.upvalues,
+                locals: this
+                    .locals
+                    .into_iter()
+                    .map(|l| LocalVariable {
+                        name: f(l.name),
+                        register: l.register,
+                        start: l.start,
+                        end: l.end,
+                    })
+                    .collect(),
+                upvalue_names: this.upvalue_names.into_iter().map(f).collect(),
                 prototypes: this
                     .prototypes
                     .into_iter()
@@ -148,7 +169,7 @@ struct CompilerFunction<S> {
     constants: Vec<Constant<S>>,
     constant_table: HashMap<IdenticalConstant<S>, ConstantIndex16>,
 
-    upvalues: Vec<(S, UpValueDescriptor)>,
+    upvalues: Vec<(S, UpValueDescriptor, LocalAttributes)>,
     functions: Vec<CompiledPrototype<S>>,
 
     register_allocator: RegisterAllocator,
@@ -156,6 +177,9 @@ struct CompilerFunction<S> {
     has_varargs: bool,
     fixed_params: u8,
     locals: Vec<(S, RegisterIndex, LocalAttributes)>,
+    // All local variables of the function, and the indexes of those that are in `locals`.
+    local_names: Vec<LocalVariable<S>>,
+    active_names: Vec<usize>,
 
     blocks: Vec<BlockDescriptor>,
     unique_jump_id: u64,
@@ -272,8 +296,11 @@ struct BlockDescriptor {
     // The index of the first jump target in this block. All jump targets above this will go out of
     // scope when the block ends.
     bottom_jump_target: usize,
-    // True if any lower function has an upvalue reference to variables in this block
+    // True if any lower function has an upvalue reference to variables in this block, or if it has a
+    // variable that has to be closed.
     owns_upvalues: bool,
+    // True if there is a variable that has to be closed, so a return can't be a tail call.
+    has_to_close: bool,
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -285,6 +312,7 @@ struct JumpTarget<S> {
     stack_top: u16,
     // The index of the active block at the target location.
     block_index: usize,
+    line_number: LineNumber,
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -299,6 +327,11 @@ struct PendingJump<S> {
     stack_top: u16,
     // Whether there are any upvalues that will go out of scope when the jump takes place.
     close_upvalues: bool,
+    line_number: LineNumber,
+}
+
+fn display_name(name: &impl AsRef<[u8]>) -> String {
+    display_utf8_lossy(name.as_ref()).to_string()
 }
 
 enum CallMode {
@@ -318,18 +351,16 @@ impl<S: StringInterner> Compiler<S> {
             stack_bottom: self.current_function.register_allocator.stack_top(),
             bottom_jump_target: self.current_function.jump_targets.len(),
             owns_upvalues: false,
+            has_to_close: false,
         });
     }
 
     fn exit_block(&mut self) -> Result<(), CompileErrorKind> {
         let last_block = self.current_function.blocks.pop().unwrap();
-        // TODO This is where to handle closing of <close> locals
-        // TODO Make sure __close is called in reverse declaration
-
         while let Some((_, last, _attrs)) = self.current_function.locals.last() {
             if last.0 as u16 >= last_block.stack_bottom {
                 self.current_function.register_allocator.free(*last);
-                self.current_function.locals.pop();
+                self.current_function.pop_local();
             } else {
                 break;
             }
@@ -398,6 +429,14 @@ impl<S: StringInterner> Compiler<S> {
                     .set_line_number(block.statements[i].line_number);
                 self.statement(&block.statements[i])?;
             }
+            // The other labels of this block are not visible anymore after this.
+            for label_statement in trailing_labels {
+                if let Statement::Label(label) = &**label_statement {
+                    self.current_function
+                        .set_line_number(label_statement.line_number);
+                    self.check_duplicate_label(&label.name)?;
+                }
+            }
             self.exit_block()?;
 
             for label_statement in trailing_labels {
@@ -448,7 +487,7 @@ impl<S: StringInterner> Compiler<S> {
 
         // A return of a single function call is a tail call, and this is the only thing
         // in Lua that is considered a tail call
-        if returns.len() == 1 {
+        if returns.len() == 1 && !self.current_function.blocks.iter().any(|b| b.has_to_close) {
             match returns.pop().unwrap() {
                 ExprDescriptor::FunctionCall { func, args } => {
                     self.call_function(*func, args, CallMode::TailCall)?;
@@ -556,8 +595,7 @@ impl<S: StringInterner> Compiler<S> {
                     .push(1)
                     .ok_or(CompileErrorKind::Registers)?;
                 self.current_function
-                    .locals
-                    .push((name.clone(), loop_var, LocalAttributes::NONE));
+                    .push_local(name.clone(), loop_var, LocalAttributes::NONE);
 
                 self.block_statements(body)?;
                 self.exit_block()?;
@@ -579,7 +617,7 @@ impl<S: StringInterner> Compiler<S> {
                             *prep_base == base && *jump == 0,
                             "instruction is not placeholder NumericForPrep"
                         );
-                        *jump = jump_offset(for_prep_index, for_loop_index)
+                        *jump = jump_offset(for_prep_index, for_loop_index + 1)
                             .ok_or(CompileErrorKind::JumpOverflow)?;
                     }
                     _ => panic!("instruction is not placeholder NumericForPrep"),
@@ -601,29 +639,29 @@ impl<S: StringInterner> Compiler<S> {
                 let loop_label = self.unique_jump_label();
 
                 assert!(arguments.len() >= 1);
-                let base = if arguments.len() == 1 {
-                    let args = self.expression(&arguments[0])?;
-                    self.expr_push_count(args, 3)?
-                } else {
-                    let iterator = self.expression(&arguments[0])?;
-                    let top = self.expr_discharge(iterator, ExprDestination::PushNew)?;
-
-                    let state = if let Some(state) = arguments.get(1) {
-                        self.expression(state)?
+                // This block contains the iterator function, the state, the control variable, and a value
+                // that is closed at the end of the loop.
+                self.enter_block();
+                let base = self
+                    .current_function
+                    .register_allocator
+                    .stack_top()
+                    .try_into()
+                    .map(RegisterIndex)
+                    .map_err(|_| CompileErrorKind::Registers)?;
+                for (i, argument) in arguments.iter().enumerate() {
+                    let argument = self.expression(argument)?;
+                    if i >= 4 {
+                        let reg = self.expr_discharge(argument, ExprDestination::AllocateNew)?;
+                        self.current_function.register_allocator.free(reg);
+                    } else if i == arguments.len() - 1 {
+                        self.expr_push_count(argument, 4 - i as u8)?;
                     } else {
-                        ExprDescriptor::Constant(Constant::Nil)
-                    };
-                    self.expr_discharge(state, ExprDestination::PushNew)?;
-
-                    let control = if let Some(control) = arguments.get(2) {
-                        self.expression(control)?
-                    } else {
-                        ExprDescriptor::Constant(Constant::Nil)
-                    };
-                    self.expr_discharge(control, ExprDestination::PushNew)?;
-
-                    top
-                };
+                        self.expr_discharge(argument, ExprDestination::PushNew)?;
+                    }
+                }
+                let name = self.string_interner.intern(b"(for state)");
+                self.mark_to_close(RegisterIndex(base.0 + 3), name)?;
 
                 self.enter_block();
                 self.enter_block();
@@ -638,11 +676,11 @@ impl<S: StringInterner> Compiler<S> {
                     .push(name_count)
                     .ok_or(CompileErrorKind::Registers)?;
                 for i in 0..name_count {
-                    self.current_function.locals.push((
+                    self.current_function.push_local(
                         names[i as usize].clone(),
                         RegisterIndex(names_reg.0 + i),
                         LocalAttributes::NONE,
-                    ));
+                    );
                 }
 
                 self.jump(loop_label.clone())?;
@@ -676,6 +714,7 @@ impl<S: StringInterner> Compiler<S> {
                 self.current_function
                     .register_allocator
                     .pop_to(base.0 as u16);
+                self.exit_block()?;
             }
         }
         Ok(())
@@ -721,12 +760,17 @@ impl<S: StringInterner> Compiler<S> {
         // `repeat` statements do not follow the trailing label rule, because the variables inside
         // the block are in scope for the `until` condition at the end.
         for statement in &repeat_statement.body.statements {
+            self.current_function.set_line_number(statement.line_number);
             self.statement(statement)?;
         }
         if let Some(return_statement) = &repeat_statement.body.return_statement {
+            self.current_function
+                .set_line_number(return_statement.line_number);
             self.return_statement(return_statement)?;
         }
 
+        self.current_function
+            .set_line_number(repeat_statement.body.closed_on);
         let condition = self.expression(&repeat_statement.until)?;
         self.expr_test(condition, true)?;
         self.jump(start_label)?;
@@ -791,7 +835,7 @@ impl<S: StringInterner> Compiler<S> {
             match self.find_variable(name.clone())? {
                 VariableDescriptor::Local(dest, attrs) => {
                     if attrs.is_const() {
-                        return Err(CompileErrorKind::AssignToConst);
+                        return Err(CompileErrorKind::AssignToConst(display_name(&name)));
                     }
 
                     self.expr_discharge(
@@ -801,7 +845,7 @@ impl<S: StringInterner> Compiler<S> {
                 }
                 VariableDescriptor::UpValue(dest, attrs) => {
                     if attrs.is_const() {
-                        return Err(CompileErrorKind::AssignToConst);
+                        return Err(CompileErrorKind::AssignToConst(display_name(&name)));
                     }
 
                     let source = self.expr_discharge(
@@ -841,8 +885,6 @@ impl<S: StringInterner> Compiler<S> {
 
         if close_count > 1 {
             return Err(CompileErrorKind::MultipleClose);
-        } else if close_count == 1 {
-            return Err(CompileErrorKind::CloseUnsupported);
         }
 
         if local_statement.values.is_empty() {
@@ -859,11 +901,11 @@ impl<S: StringInterner> Compiler<S> {
                 .push(Operation::LoadNil { dest, count });
             for i in 0..name_len {
                 let (name, attr) = &local_statement.names[i];
-                self.current_function.locals.push((
+                self.current_function.push_local(
                     name.clone(),
                     RegisterIndex(dest.0 + i as u8),
                     *attr,
-                ));
+                );
             }
         } else {
             for i in 0..val_len {
@@ -880,22 +922,44 @@ impl<S: StringInterner> Compiler<S> {
 
                     for j in 0..names_left {
                         let (name, attr) = &local_statement.names[val_len - 1 + j as usize];
-                        self.current_function.locals.push((
+                        self.current_function.push_local(
                             name.clone(),
                             RegisterIndex(dest.0 + j),
                             *attr,
-                        ));
+                        );
                     }
                 } else {
                     let reg = self.expr_discharge(expr, ExprDestination::PushNew)?;
                     let (name, attr) = &local_statement.names[i];
-                    self.current_function
-                        .locals
-                        .push((name.clone(), reg, *attr));
+                    self.current_function.push_local(name.clone(), reg, *attr);
                 }
             }
         }
 
+        if let Some(i) = (local_statement.names.iter()).position(|(_, attr)| attr.is_close()) {
+            let (name, _) = &local_statement.names[i];
+            let locals = &self.current_function.locals;
+            let (_, reg, _) = locals[locals.len() - name_len + i];
+            self.mark_to_close(reg, name.clone())?;
+        }
+
+        Ok(())
+    }
+
+    /// Close the variable in this register when leaving the current block.
+    fn mark_to_close(
+        &mut self,
+        value: RegisterIndex,
+        name: S::String,
+    ) -> Result<(), CompileErrorKind> {
+        let name = self.get_constant(Constant::String(name))?;
+        self.current_function
+            .operations
+            .push(Operation::MarkClose { value, name });
+        let block = self.current_function.blocks.last_mut().unwrap();
+        // All jumps out of this block have to close it.
+        block.owns_upvalues = true;
+        block.has_to_close = true;
         Ok(())
     }
 
@@ -955,13 +1019,13 @@ impl<S: StringInterner> Compiler<S> {
                 AssignmentTarget::Name(name) => match this.find_variable(name.clone())? {
                     VariableDescriptor::Local(dest, attrs) => {
                         if attrs.is_const() {
-                            return Err(CompileErrorKind::AssignToConst);
+                            return Err(CompileErrorKind::AssignToConst(display_name(&name)));
                         }
                         this.expr_discharge(expr, ExprDestination::Register(dest))?;
                     }
                     VariableDescriptor::UpValue(dest, attrs) => {
                         if attrs.is_const() {
-                            return Err(CompileErrorKind::AssignToConst);
+                            return Err(CompileErrorKind::AssignToConst(display_name(&name)));
                         }
                         let (source, source_is_temp) = this.expr_any_register(expr)?;
                         this.current_function
@@ -1049,11 +1113,8 @@ impl<S: StringInterner> Compiler<S> {
             .register_allocator
             .push(1)
             .ok_or(CompileErrorKind::Registers)?;
-        self.current_function.locals.push((
-            local_function.name.clone(),
-            dest,
-            LocalAttributes::NONE,
-        ));
+        self.current_function
+            .push_local(local_function.name.clone(), dest, LocalAttributes::NONE);
 
         let proto = self.new_prototype(
             FunctionRef::Named(
@@ -1373,18 +1434,22 @@ impl<S: StringInterner> Compiler<S> {
                             }
                         }
 
-                        get_function(self, i + 1)
-                            .upvalues
-                            .push((name.clone(), UpValueDescriptor::ParentLocal(register)));
+                        get_function(self, i + 1).upvalues.push((
+                            name.clone(),
+                            UpValueDescriptor::ParentLocal(register),
+                            attrs,
+                        ));
                         let mut upvalue_index = UpValueIndex(
                             (get_function(self, i + 1).upvalues.len() - 1)
                                 .try_into()
                                 .map_err(|_| CompileErrorKind::UpValues)?,
                         );
                         for k in i + 2..=current_function {
-                            get_function(self, k)
-                                .upvalues
-                                .push((name.clone(), UpValueDescriptor::Outer(upvalue_index)));
+                            get_function(self, k).upvalues.push((
+                                name.clone(),
+                                UpValueDescriptor::Outer(upvalue_index),
+                                attrs,
+                            ));
                             upvalue_index = UpValueIndex(
                                 (get_function(self, k).upvalues.len() - 1)
                                     .try_into()
@@ -1399,16 +1464,16 @@ impl<S: StringInterner> Compiler<S> {
             // The top-level function has an implicit _ENV upvalue (this is the only upvalue it can
             // have), and we add it if it is ever referenced.
             if i == 0 && name.as_ref() == b"_ENV" && get_function(self, i).upvalues.is_empty() {
-                get_function(self, 0)
-                    .upvalues
-                    .push((name.clone(), UpValueDescriptor::Environment));
+                get_function(self, 0).upvalues.push((
+                    name.clone(),
+                    UpValueDescriptor::Environment,
+                    LocalAttributes::NONE,
+                ));
             }
 
             for j in 0..get_function(self, i).upvalues.len() {
                 if name.as_ref() == get_function(self, i).upvalues[j].0.as_ref() {
-                    // Functions are never const unless assigned in a
-                    // local statement, so synthesize a non-const
-                    let attrs = LocalAttributes::NONE;
+                    let attrs = get_function(self, i).upvalues[j].2;
                     let upvalue_index =
                         UpValueIndex(j.try_into().map_err(|_| CompileErrorKind::UpValues)?);
                     if i == current_function {
@@ -1416,9 +1481,11 @@ impl<S: StringInterner> Compiler<S> {
                     } else {
                         let mut upvalue_index = upvalue_index;
                         for k in i + 1..=current_function {
-                            get_function(self, k)
-                                .upvalues
-                                .push((name.clone(), UpValueDescriptor::Outer(upvalue_index)));
+                            get_function(self, k).upvalues.push((
+                                name.clone(),
+                                UpValueDescriptor::Outer(upvalue_index),
+                                attrs,
+                            ));
                             upvalue_index = UpValueIndex(
                                 (get_function(self, k).upvalues.len() - 1)
                                     .try_into()
@@ -1495,9 +1562,26 @@ impl<S: StringInterner> Compiler<S> {
                 block_index: current_block_index,
                 stack_top: current_stack_top,
                 close_upvalues: false,
+                line_number: self.current_function.current_line_number,
             });
         }
 
+        Ok(())
+    }
+
+    // Labels must be different from all visible ones, even if those are in another block.
+    fn check_duplicate_label(&self, name: &S::String) -> Result<(), CompileErrorKind> {
+        for jump_target in &self.current_function.jump_targets {
+            match &jump_target.label {
+                JumpLabel::Named(other) if other.as_ref() == name.as_ref() => {
+                    return Err(CompileErrorKind::DuplicateLabel(
+                        display_name(name),
+                        jump_target.line_number,
+                    ));
+                }
+                _ => {}
+            }
+        }
         Ok(())
     }
 
@@ -1507,12 +1591,8 @@ impl<S: StringInterner> Compiler<S> {
         let current_stack_top = self.current_function.register_allocator.stack_top();
         let current_block_index = self.current_function.blocks.len().checked_sub(1).unwrap();
 
-        for jump_target in self.current_function.jump_targets.iter().rev() {
-            if jump_target.block_index < current_block_index {
-                break;
-            } else if jump_target.label == jump_label {
-                return Err(CompileErrorKind::DuplicateLabel);
-            }
+        if let JumpLabel::Named(name) = &jump_label {
+            self.check_duplicate_label(name)?;
         }
 
         self.current_function.jump_targets.push(JumpTarget {
@@ -1520,6 +1600,7 @@ impl<S: StringInterner> Compiler<S> {
             instruction: target_instruction,
             stack_top: current_stack_top,
             block_index: current_block_index,
+            line_number: self.current_function.current_line_number,
         });
 
         let mut resolving_jumps = Vec::new();
@@ -1539,7 +1620,17 @@ impl<S: StringInterner> Compiler<S> {
         for pending_jump in resolving_jumps {
             assert!(pending_jump.stack_top <= current_stack_top);
             if pending_jump.stack_top < current_stack_top {
-                return Err(CompileErrorKind::JumpLocal);
+                let local = (self.current_function.locals.iter())
+                    .find(|(_, reg, _)| reg.0 as u16 >= pending_jump.stack_top)
+                    .map(|(name, _, _)| display_name(name));
+                return Err(CompileErrorKind::JumpLocal(
+                    match &pending_jump.target {
+                        JumpLabel::Named(name) => display_name(name),
+                        _ => "break".into(),
+                    },
+                    pending_jump.line_number,
+                    local.unwrap_or_default(),
+                ));
             }
 
             match &mut self.current_function.operations[pending_jump.instruction] {
@@ -2452,7 +2543,7 @@ impl<S: StringInterner> Compiler<S> {
     }
 }
 
-impl<S: Clone> CompilerFunction<S> {
+impl<S: Clone + AsRef<[u8]>> CompilerFunction<S> {
     #[inline(never)]
     fn start(
         reference: FunctionRef<S>,
@@ -2475,6 +2566,8 @@ impl<S: Clone> CompilerFunction<S> {
             has_varargs: false,
             fixed_params: 0,
             locals: Vec::new(),
+            local_names: Vec::new(),
+            active_names: Vec::new(),
             blocks: Vec::new(),
             unique_jump_id: 0,
             jump_targets: Vec::new(),
@@ -2494,11 +2587,11 @@ impl<S: Clone> CompilerFunction<S> {
         function.has_varargs = has_varargs;
         function.fixed_params = fixed_params;
         for i in 0..fixed_params {
-            function.locals.push((
+            function.push_local(
                 parameters[i as usize].clone(),
                 RegisterIndex(i),
                 LocalAttributes::NONE,
-            ));
+            );
         }
         Ok(function)
     }
@@ -2509,8 +2602,7 @@ impl<S: Clone> CompilerFunction<S> {
             count: VarCount::constant(0),
         });
         assert!(self.locals.len() == self.fixed_params as usize);
-        for (_, r, _attrs) in self.locals.drain(..) {
-            // TODO Handle close locals
+        while let Some(r) = self.pop_local() {
             // TODO Maybe unify their handling to keep DRY?
             self.register_allocator.free(r);
         }
@@ -2520,8 +2612,13 @@ impl<S: Clone> CompilerFunction<S> {
             "register leak detected"
         );
 
-        if !self.pending_jumps.is_empty() {
-            return Err(CompileErrorKind::GotoInvalid);
+        if let Some(jump) = self.pending_jumps.first() {
+            return Err(match &jump.target {
+                JumpLabel::Named(name) => {
+                    CompileErrorKind::GotoInvalid(display_name(name), jump.line_number)
+                }
+                _ => CompileErrorKind::BreakInvalid(jump.line_number),
+            });
         }
 
         let mut operation_lines = self.operation_lines;
@@ -2555,9 +2652,30 @@ impl<S: Clone> CompilerFunction<S> {
                     line_number,
                 })
                 .collect(),
-            upvalues: self.upvalues.iter().map(|(_, d)| *d).collect(),
+            upvalues: self.upvalues.iter().map(|(_, d, _)| *d).collect(),
+            locals: self.local_names,
+            upvalue_names: self.upvalues.into_iter().map(|(name, _, _)| name).collect(),
             prototypes: self.functions.into_iter().map(|f| Box::new(f)).collect(),
         })
+    }
+
+    fn push_local(&mut self, name: S, register: RegisterIndex, attrs: LocalAttributes) {
+        self.active_names.push(self.local_names.len());
+        self.local_names.push(LocalVariable {
+            name: name.clone(),
+            register,
+            start: self.operations.len() as u32,
+            end: u32::MAX,
+        });
+        self.locals.push((name, register, attrs));
+    }
+
+    fn pop_local(&mut self) -> Option<RegisterIndex> {
+        let (_, register, _) = self.locals.pop()?;
+        if let Some(index) = self.active_names.pop() {
+            self.local_names[index].end = self.operations.len() as u32;
+        }
+        Some(register)
     }
 
     pub fn set_line_number(&mut self, line_number: LineNumber) {

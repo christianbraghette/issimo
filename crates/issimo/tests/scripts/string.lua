@@ -30,7 +30,9 @@ do
     assert(string.len(-1.2) == 4)
     assert(string.len(1.23) == 4)
     assert(string.len(2147483647) == 10)
-    assert(string.len(-2147483648) == 11)
+    assert(string.len(math.mininteger) == 11)
+    -- This is a float, as 2147483648 does not fit in an integer
+    assert(-2147483648 .. "" == "-2.147484e+09")
 end
 
 do

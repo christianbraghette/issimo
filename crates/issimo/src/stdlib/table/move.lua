@@ -28,35 +28,45 @@
 ******************************************************************************/
 ]]
 
-src, src_base, end_idx, dst_base, dst = ...
+local src, src_base, end_idx, dst_base, dst = ...
 
 if dst == nil then
     dst = src
 end
 
-src_base = math.tointeger(src_base)
-end_idx = math.tointeger(end_idx)
-dst_base = math.tointeger(dst_base)
+-- The errors are the same as for functions in C, level 2 is the position of the caller.
+local function check(value, index, expected)
+    if type(value) ~= expected then
+        error("bad argument #" .. index .. " to 'move' (" .. expected .. " expected, got " .. type(value) .. ")", 3)
+    end
+end
+local function check_integer(value, index)
+    local integer = math.tointeger(value)
+    if integer == nil then
+        check(value, index, "number")
+        error("bad argument #" .. index .. " to 'move' (number has no integer representation)", 3)
+    end
+    return integer
+end
 
-if src_base == nil or end_idx == nil or dst_base == nil then
-    error("arguments to move must be integers")
-end
-if type(src) ~= "table" or type(dst) ~= "table" then
-    error("arguments to move must be tables")
-end
+check(src, 1, "table")
+src_base = check_integer(src_base, 2)
+end_idx = check_integer(end_idx, 3)
+dst_base = check_integer(dst_base, 4)
+check(dst, 5, "table")
 
 if end_idx < src_base then
     return dst
 end
 
 if src_base <= 0 and end_idx >= math.maxinteger + src_base then
-    error("too many elements to move") -- n would overflow
+    error("bad argument #3 to 'move' (too many elements to move)", 2) -- n would overflow
 end
 
 local n = end_idx - src_base + 1   -- number of elements to move
 
 if dst_base > math.maxinteger - n + 1 then
-    error("destination wrap around")
+    error("bad argument #4 to 'move' (destination wrap around)", 2)
 end
 
 if dst_base > end_idx or dst_base <= src_base or dst ~= src then

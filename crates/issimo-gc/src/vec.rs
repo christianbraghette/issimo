@@ -47,6 +47,19 @@ unsafe impl<'gc, T: Collect + Copy> Collect for GcVec<'gc, T> {
     }
 }
 
+impl<'gc, T: Collect + Copy> GcVec<'gc, T> {
+    /// Keep the memory of this vector, but without tracing its elements.
+    ///
+    /// This is for collections with weak references. All elements that contain any pointer to a dead object
+    /// must be removed before the next sweep begins.
+    #[inline]
+    pub fn trace_buffer(&self, cc: &Collection) {
+        if let Some(buffer) = self.buffer {
+            cc.trace_buffer(buffer);
+        }
+    }
+}
+
 impl<'gc, T> GcVec<'gc, T> {
     const CHECK: () = {
         assert!(mem::size_of::<T>() != 0, "zero sized types are unsupported");

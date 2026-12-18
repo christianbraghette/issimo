@@ -1,18 +1,18 @@
 use core::mem;
 use core::pin::Pin;
 
-use anyhow::Context as _;
 use issimo_gc::{metrics::MemoryError, Collect, Mutation};
 
 use crate::{
     async_callback::{AsyncSequence, Locals},
     async_sequence,
+    error::ErrorMessage,
     fuel::count_fuel,
     meta_ops::{self, concat_separated, ConcatMetaResult, MetaOperatorError, MetaResult},
     table::RawTable,
     BoxSequence, Callback, CallbackReturn, Closure, Context, Error, Execution, Function, Integer,
     IntoValue, MetaMethod, Sequence, SequencePoll, SequenceReturn, Stack, StashedError,
-    StashedFunction, StashedTable, StashedValue, Table, Value,
+    StashedFunction, StashedTable, StashedValue, Table, TypeError, Value,
 };
 
 pub fn load_table<'gc>(ctx: Context<'gc>) {
@@ -43,7 +43,7 @@ pub fn load_table<'gc>(ctx: Context<'gc>) {
             }
 
             let length = try_compute_length(start, end)
-                .ok_or_else(|| "Too many values to unpack".into_value(ctx))?;
+                .ok_or_else(|| ErrorMessage("too many results to unpack"))?;
             Unpack::MainLoop {
                 start,
                 table,
@@ -192,8 +192,6 @@ async fn index_set_helper(
 
 const FUEL_PER_SHIFTED_ITEM: i32 = 1;
 
-// Minor difference from PRLua: When the table is empty, table.remove(t, #t),
-// will return nil, even if the table has an element at index 0.
 fn table_remove_impl<'gc>(
     ctx: Context<'gc>,
     mut exec: Execution<'gc, '_>,
@@ -228,10 +226,16 @@ fn table_remove_impl<'gc>(
             (RawArrayOpResult::Possible, len) => {
                 length = Some(len);
             }
+            (RawArrayOpResult::Outside(key), _) => {
+                let value = inner
+                    .raw_table
+                    .set(&ctx, Value::Integer(key), Value::Nil)
+                    .unwrap_or_default();
+                stack.push_back(value);
+                return Ok(CallbackReturn::Return);
+            }
             (RawArrayOpResult::Failed, _) => {
-                return Err("Invalid index passed to table.remove"
-                    .into_value(ctx)
-                    .into());
+                return Err(TypeError::invalid_argument(2, "position out of bounds").into());
             }
         }
     } else {
@@ -247,8 +251,7 @@ fn table_remove_impl<'gc>(
             } else {
                 let call = seq.try_enter(|ctx, locals, _, stack| {
                     let table = locals.fetch(&table);
-                    let call = meta_ops::len(ctx, Value::Table(table))
-                        .context("error while calling __len")?;
+                    let call = meta_ops::len(ctx, Value::Table(table))?;
                     Ok(prep_metaop_call(ctx, stack, locals, call))
                 })?;
                 if let Some(call) = call {
@@ -257,7 +260,7 @@ fn table_remove_impl<'gc>(
                 let len = seq.try_enter(|ctx, _, _, mut stack| {
                     Ok(stack
                         .consume::<Integer>(ctx)
-                        .context("__len returned invalid length")?)
+                        .map_err(|_| ErrorMessage("object length is not an integer"))?)
                 })?;
                 len
             };
@@ -266,9 +269,9 @@ fn table_remove_impl<'gc>(
 
             // either index and length are zero, or index == length + 1 (without overflow)
             if index.saturating_sub(1) == length {
-                seq.enter(|_, _, _, mut stack| {
-                    stack.push_back(Value::Nil);
-                });
+                index_helper(&mut seq, &table, index, 0).await?;
+                let nil = seq.enter(|ctx, locals, _, _| locals.stash(&ctx, Value::Nil));
+                index_set_helper(&mut seq, &table, index, nil, 1).await?;
                 Ok(SequenceReturn::Return)
             } else if index >= 1 && index <= length {
                 // Get the value of the element to remove; we'll keep it on the stack.
@@ -302,10 +305,8 @@ fn table_remove_impl<'gc>(
                 // The last value is still on the stack
                 Ok(SequenceReturn::Return)
             } else {
-                seq.try_enter(|ctx, _, _, _| {
-                    Err("Invalid index passed to table.remove"
-                        .into_value(ctx)
-                        .into())
+                seq.try_enter(|_, _, _, _| {
+                    Err(TypeError::invalid_argument(2, "position out of bounds").into())
                 })
             }
         }
@@ -322,10 +323,13 @@ fn table_insert_impl<'gc>(
     let index: Option<Integer>;
     let value: Value;
     match stack.len() {
-        0..=1 => return Err("Missing arguments to insert".into_value(ctx).into()),
+        0..=1 => return Err(ErrorMessage("wrong number of arguments to 'insert'").into()),
         2 => {
             (table, value) = stack.consume(ctx)?;
             index = None;
+        }
+        4.. => {
+            return Err(ErrorMessage("wrong number of arguments to 'insert'").into());
         }
         _ => {
             let i: Integer;
@@ -378,10 +382,8 @@ fn table_insert_impl<'gc>(
             (RawArrayOpResult::Possible, len) => {
                 length = Some(len);
             }
-            (RawArrayOpResult::Failed, _) => {
-                return Err("Invalid index passed to table.insert"
-                    .into_value(ctx)
-                    .into());
+            (RawArrayOpResult::Outside(_) | RawArrayOpResult::Failed, _) => {
+                return Err(TypeError::invalid_argument(2, "position out of bounds").into());
             }
         }
     } else {
@@ -398,8 +400,7 @@ fn table_insert_impl<'gc>(
             } else {
                 let call = seq.try_enter(|ctx, locals, _, stack| {
                     let table = locals.fetch(&table);
-                    let call = meta_ops::len(ctx, Value::Table(table))
-                        .context("error while calling __len")?;
+                    let call = meta_ops::len(ctx, Value::Table(table))?;
                     Ok(prep_metaop_call(ctx, stack, locals, call))
                 })?;
                 if let Some(call) = call {
@@ -408,7 +409,7 @@ fn table_insert_impl<'gc>(
                 let len = seq.try_enter(|ctx, _, _, mut stack| {
                     Ok(stack
                         .consume::<Integer>(ctx)
-                        .context("__len returned invalid length")?)
+                        .map_err(|_| ErrorMessage("object length is not an integer"))?)
                 })?;
                 len
             };
@@ -416,10 +417,8 @@ fn table_insert_impl<'gc>(
             let end_index = match length.checked_add(1) {
                 Some(i) => i,
                 None => {
-                    return seq.try_enter(|ctx, _, _, _| {
-                        Err("Invalid table length in table.insert"
-                            .into_value(ctx)
-                            .into())
+                    return seq.try_enter(|_, _, _, _| {
+                        Err(ErrorMessage("object length is not an integer").into())
                     });
                 }
             };
@@ -427,10 +426,8 @@ fn table_insert_impl<'gc>(
             let index = index.unwrap_or(end_index);
 
             if !(1..=end_index).contains(&index) {
-                return seq.try_enter(|ctx, _, _, _| {
-                    Err("Invalid index passed to table.insert"
-                        .into_value(ctx)
-                        .into())
+                return seq.try_enter(|_, _, _, _| {
+                    Err(TypeError::invalid_argument(2, "position out of bounds").into())
                 });
             }
 
@@ -636,7 +633,7 @@ impl<'gc> Sequence<'gc> for Unpack<'gc> {
                 return Ok(SequencePoll::Return);
             }
             let length = try_compute_length(start, end)
-                .ok_or_else(|| "Too many values to unpack".into_value(ctx))?;
+                .ok_or_else(|| ErrorMessage("too many results to unpack"))?;
             *self = Unpack::MainLoop {
                 start,
                 table,
@@ -725,6 +722,8 @@ impl<'gc> Sequence<'gc> for Unpack<'gc> {
 enum RawArrayOpResult<T> {
     Success(T),
     Possible,
+    /// Not a part of the sequence, but allowed
+    Outside(Integer),
     Failed,
 }
 
@@ -747,7 +746,7 @@ fn array_remove_shift<'gc>(
         let index;
         if let Some(k) = key {
             if k == 0 && length == 0 || k == length as Integer + 1 {
-                return RawArrayOpResult::Success(Value::Nil);
+                return RawArrayOpResult::Outside(k);
             } else if k >= 1 && k <= length as Integer {
                 index = (k - 1) as usize;
             } else {
@@ -755,7 +754,7 @@ fn array_remove_shift<'gc>(
             }
         } else {
             if length == 0 {
-                return RawArrayOpResult::Success(Value::Nil);
+                return RawArrayOpResult::Outside(0);
             } else {
                 index = length - 1;
             }
