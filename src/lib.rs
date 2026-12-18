@@ -15,6 +15,7 @@ pub mod error;
 pub mod finalizers;
 pub mod fuel;
 pub mod function;
+pub mod interrupt;
 pub mod lua;
 pub mod meta_ops;
 pub mod num;
@@ -41,6 +42,7 @@ pub use self::{
     error::{Error, ExternError, RuntimeError, TypeError},
     fuel::Fuel,
     function::Function,
+    interrupt::Interrupt,
     lua::{Context, Lua},
     meta_ops::MetaMethod,
     num::{Integer, Number},

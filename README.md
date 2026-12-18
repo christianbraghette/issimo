@@ -53,6 +53,9 @@ Things to know when using it on a microcontroller:
     with an error. The default is 64 levels, which needs at most 50KB. Every block, statement,
     expression, and list of arguments is a level, and so is every operator in a chain like `a + b + c`.
     Running scripts does not use more of the native stack for nested calls.
+  * `Lua::execute_async` runs a script as part of any async executor, and an `Interrupt` in a `static` can
+    pause and resume it from other tasks or interrupt handlers. The firmware has to provide an
+    implementation of `critical-section`, which is usually done by the HAL.
   * Objects larger than 1KB, thread stacks, and the handles (8 bytes per object) are not compacted.
   * `Lua::set_gc_pacing` can be used to trade CPU time for a lower memory usage.
   * `print` has to be provided with `Lua::load_print`, and `math.random` always has the same initial

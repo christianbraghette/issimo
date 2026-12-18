@@ -1,4 +1,4 @@
-use core::{cell::Cell, ops};
+use core::{cell::Cell, future, ops, task::Poll};
 
 use gc_arena::{
     arena::{CollectionPhase, Root},
@@ -12,7 +12,7 @@ use crate::{
     stdlib::{load_base, load_coroutine, load_math, load_string, load_table},
     string::InternedStringSet,
     thread::BadThreadMode,
-    Closure, Error, ExternError, FromMultiValue, FromValue, Fuel, IntoValue, Registry,
+    Closure, Error, ExternError, FromMultiValue, FromValue, Fuel, Interrupt, IntoValue, Registry,
     RuntimeError, Singleton, StashedClosure, StashedExecutor, String, Table, TypeError, Value,
 };
 
@@ -422,10 +422,6 @@ impl Lua {
     /// This will periodically exit the arena in order to collect garbage concurrently with running
     /// Lua code.
     pub fn finish(&mut self, executor: &StashedExecutor) -> Result<(), BadThreadMode> {
-        // Garbage can't be collected while running, so on systems with little memory we should not
-        // do this for too long.
-        const FUEL_PER_GC: i32 = 1024;
-
         loop {
             let mut fuel = Fuel::with(FUEL_PER_GC);
 
@@ -448,6 +444,65 @@ impl Lua {
         self.finish(executor).map_err(RuntimeError::new)?;
         self.try_enter(|ctx| ctx.fetch(executor).take_result::<R>(ctx)?)
     }
+
+    /// Like [`Lua::execute`], but shares the CPU with other tasks and can be paused.
+    ///
+    /// Other tasks of the same async executor can run after every 1024 units of fuel. While `interrupt`
+    /// is paused this does not use any CPU time at all. This works with any async executor.
+    ///
+    /// Dropping the returned future is another way to pause: the Lua code does not lose its state, and
+    /// continues when this is called again with the same `executor`. In the meantime, `Lua` can be used
+    /// for something else.
+    ///
+    /// ```
+    /// use piccolo::{Executor, ExternError, Interrupt, Lua};
+    ///
+    /// // Call `LUA_INTERRUPT.pause()` and `LUA_INTERRUPT.resume()` from any task or interrupt handler.
+    /// static LUA_INTERRUPT: Interrupt = Interrupt::new();
+    ///
+    /// async fn run_script(lua: &mut Lua, source: &[u8]) -> Result<(), ExternError> {
+    ///     let closure = lua.load(None, source)?;
+    ///     let executor =
+    ///         lua.enter(|ctx| ctx.stash(Executor::start(ctx, ctx.fetch(&closure).into(), ())));
+    ///     lua.execute_async(&executor, &LUA_INTERRUPT).await
+    /// }
+    /// ```
+    pub async fn execute_async<R: for<'gc> FromMultiValue<'gc>>(
+        &mut self,
+        executor: &StashedExecutor,
+        interrupt: &'static Interrupt,
+    ) -> Result<R, ExternError> {
+        loop {
+            interrupt.resumed().await;
+            let mut fuel = Fuel::with(FUEL_PER_GC).with_interrupt(interrupt);
+            if self
+                .enter(|ctx| ctx.fetch(executor).step(ctx, &mut fuel))
+                .map_err(RuntimeError::new)?
+            {
+                return self.try_enter(|ctx| ctx.fetch(executor).take_result::<R>(ctx)?);
+            }
+            yield_now().await;
+        }
+    }
+}
+
+// Garbage can't be collected while running, so on systems with little memory we should not do this for
+// too long.
+const FUEL_PER_GC: i32 = 1024;
+
+/// Let the async executor run other tasks.
+async fn yield_now() {
+    let mut yielded = false;
+    future::poll_fn(|cx| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await
 }
 
 const DEFAULT_MAX_NESTING: usize = 64;

@@ -16,6 +16,8 @@
 - **Breaking** - Add a `max_nesting` parameter to `compiler::parse_chunk`, rename
   `ParseErrorKind::RecursionLimit` to `NestingLimit`
 - Fix panics and an endless loop in the compiler when a function uses all 256 registers
+- Add `Interrupt`, to pause and resume Lua code from interrupt handlers or other tasks, and
+  `Lua::execute_async` to run it as part of any async executor
 - Add `Lua::load_print`, `Lua::set_gc_pacing` and `Lua::reserved_memory`
 - Hexadecimal integers wrap around, as in PUC-Rio Lua
 - Fix incorrect comparisons between large integers and floats, `%` overflows, and `math.floor` /

@@ -1,3 +1,5 @@
+use crate::Interrupt;
+
 /// A counter for tracking the amount of time spent in `Executor::step` and in callbacks.
 ///
 /// The fuel unit is *approximately* one VM instruction, but this is just a rough estimate
@@ -9,6 +11,7 @@
 pub struct Fuel {
     fuel: i32,
     interrupted: bool,
+    external: Option<&'static Interrupt>,
 }
 
 impl Fuel {
@@ -20,7 +23,14 @@ impl Fuel {
         Self {
             fuel,
             interrupted: false,
+            external: None,
         }
+    }
+
+    /// Also stop as soon as the given [`Interrupt`] is paused.
+    pub fn with_interrupt(mut self, interrupt: &'static Interrupt) -> Self {
+        self.external = Some(interrupt);
+        self
     }
 
     /// Refills fuel up to a given maximum and also clears the fuel interrupt flag.
@@ -75,9 +85,10 @@ impl Fuel {
         self.interrupted = false;
     }
 
-    /// Returns true if we have positive fuel remaining *and* we have not been interrupted.
+    /// Returns true if we have positive fuel remaining *and* we have not been interrupted, also not by
+    /// an external [`Interrupt`].
     pub fn should_continue(&self) -> bool {
-        self.fuel > 0 && !self.interrupted
+        self.fuel > 0 && !self.interrupted && !self.external.is_some_and(Interrupt::is_paused)
     }
 }
 
