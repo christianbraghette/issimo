@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.0 (unreleased)
 
-All changes since issimo was forked from piccolo 0.3.3.
+The first version of issimo. These are all changes since it was forked from piccolo 0.3.3.
 
 ### Breaking changes
 

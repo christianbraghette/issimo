@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "issimo"
-version = "0.3.3"
+version = "0.1.0"
 dependencies = [
  "allocator-api2",
  "anyhow",
@@ -107,7 +107,7 @@ dependencies = [
 
 [[package]]
 name = "issimo-luac"
-version = "0.3.3"
+version = "0.1.0"
 dependencies = [
  "critical-section",
  "issimo",
