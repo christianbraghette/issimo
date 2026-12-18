@@ -1,0 +1,29 @@
+[package]
+name = "issimo"
+description = "Stackless Lua VM implemented in pure Rust"
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["compiler"]
+# Everything that is required to load source code. This is not used by firmware that only runs bytecode.
+compiler = ["dep:hashbrown"]
+
+[dependencies]
+allocator-api2.workspace = true
+anyhow.workspace = true
+critical-section.workspace = true
+hashbrown = { workspace = true, optional = true }
+issimo-gc.workspace = true
+libm.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(not(target_has_atomic = "ptr"))'.dependencies]
+portable-atomic-util.workspace = true
+
+[dev-dependencies]
+critical-section = { workspace = true, features = ["std"] }

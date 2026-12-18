@@ -1,0 +1,18 @@
+[package]
+name = "issimo-gc"
+description = "Safe, incremental, compacting garbage collected arenas"
+readme = "README.md"
+authors = ["kyren <catherine@kyju.org>", "moulins", "Aaron Hill <aa1ronham@gmail.com>", "Christian Braghette <christian@braghette.com>"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+allocator-api2.workspace = true
+issimo-gc-derive.workspace = true
+
+[dev-dependencies]
+rand = "0.8"
+trybuild = "1.0"

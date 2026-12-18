@@ -31,10 +31,10 @@ This runs a script that is compiled together with the firmware. In `Cargo.toml`:
 
 ```toml
 [dependencies]
-issimo = { path = "../issimo", default-features = false }
+issimo = { path = "../issimo/crates/issimo", default-features = false }
 
 [build-dependencies]
-issimo-luac = { path = "../issimo/luac" }
+issimo-luac = { path = "../issimo/crates/issimo-luac" }
 ```
 
 In `build.rs`:
@@ -206,7 +206,7 @@ Garbage is collected between those calls. The lifetime `'gc` makes sure at compi
 the arena, use `Context::stash` and `Context::fetch` to keep values outside. `Gc` pointers point to a small handle that
 never moves, so objects can be moved together during the normal sweep, and empty 4KB chunks are given back to
 the allocator. Objects larger than 1KB, the stacks of Lua threads, and the handles (8 bytes per object) are not
-compacted. See [gc-arena](gc-arena) for details.
+compacted. See [issimo-gc](crates/issimo-gc) for details.
 
 **Stackless VM.** Calls between Lua and Rust are never nested on the native stack. A callback that has to call a
 Lua function returns a `Sequence` instead, which the `Executor` continues when the function has returned. It is
@@ -222,24 +222,26 @@ depth.
 
 ## Development
 
-| Path                       | Content                                                        |
-| -------------------------- | -------------------------------------------------------------- |
-| [`src`](src)               | The VM, the standard library, and the compiler                 |
-| [`gc-arena`](gc-arena)     | The garbage collector, a modified copy of `gc-arena`           |
-| [`luac`](luac)             | `issimo-luac`, the compiler for computers                     |
-| [`tests/scripts`](tests/scripts) | Lua scripts that have to run without any error           |
+| Path                                                 | Content                                             |
+| ---------------------------------------------------- | --------------------------------------------------- |
+| [`crates/issimo`](crates/issimo)                     | The VM, the standard library, and the compiler      |
+| [`crates/issimo-gc`](crates/issimo-gc)               | The garbage collector, a modified copy of gc-arena  |
+| [`crates/issimo-gc-derive`](crates/issimo-gc-derive) | The `Collect` derive macro of `issimo-gc`           |
+| [`crates/issimo-luac`](crates/issimo-luac)           | The command line compiler, and the one for `build.rs` |
+
+Lua scripts in `crates/issimo/tests/scripts` are part of the tests, and have to run without any error.
 
 ```sh
 cargo test --workspace
-cargo check --no-default-features
+cargo check -p issimo --no-default-features
 ```
 
 `table.sort` and `table.move` are written in Lua and included as bytecode. After changing them, or the bytecode
 format, they have to be compiled again. A test fails if they are outdated:
 
 ```sh
-cargo run -p issimo-luac -- src/stdlib/table/sort.lua
-cargo run -p issimo-luac -- src/stdlib/table/move.lua
+cargo run -p issimo-luac -- crates/issimo/src/stdlib/table/sort.lua
+cargo run -p issimo-luac -- crates/issimo/src/stdlib/table/move.lua
 ```
 
 ## License

@@ -7,6 +7,7 @@ The first version of issimo. These are all changes since it was forked from picc
 ### Breaking changes
 
 - The crate is renamed from `piccolo` to `issimo`, and `_VERSION` is `"issimo"`
+- The modified garbage collector is a separate crate, `issimo-gc`, instead of `gc-arena`
 - The license is only MIT, and no longer MIT or CC0
 - Integers are `i32` and floats are `f32`
 - The crate is always `no_std`. Remove the `std` feature, the `io` module, `Lua::full`, `Lua::load_io`,

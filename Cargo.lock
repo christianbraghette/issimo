@@ -33,26 +33,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
-name = "gc-arena"
-version = "0.5.3"
-dependencies = [
- "allocator-api2",
- "gc-arena-derive",
- "rand",
- "trybuild",
-]
-
-[[package]]
-name = "gc-arena-derive"
-version = "0.5.3"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.68",
- "synstructure",
-]
-
-[[package]]
 name = "getrandom"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -98,11 +78,31 @@ dependencies = [
  "allocator-api2",
  "anyhow",
  "critical-section",
- "gc-arena",
  "hashbrown 0.14.5",
+ "issimo-gc",
  "libm",
  "portable-atomic-util",
  "thiserror",
+]
+
+[[package]]
+name = "issimo-gc"
+version = "0.1.0"
+dependencies = [
+ "allocator-api2",
+ "issimo-gc-derive",
+ "rand",
+ "trybuild",
+]
+
+[[package]]
+name = "issimo-gc-derive"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.68",
+ "synstructure",
 ]
 
 [[package]]

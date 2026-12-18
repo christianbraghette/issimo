@@ -1,10 +1,6 @@
 [workspace]
 resolver = "2"
-members = [
-    "gc-arena",
-    "gc-arena/derive",
-    "luac",
-]
+members = ["crates/*"]
 
 [workspace.package]
 version = "0.1.0"
@@ -17,38 +13,10 @@ repository = "https://github.com/christianbraghette/issimo"
 allocator-api2 = { version = "0.2", default-features = false, features = ["alloc"] }
 anyhow = { version = "1.0.98", default-features = false }
 critical-section = "1.2"
-gc-arena = { path = "./gc-arena", version = "0.5.3" }
 hashbrown = { version = "0.14", default-features = false }
+issimo = { path = "crates/issimo", version = "0.1.0", default-features = false }
+issimo-gc = { path = "crates/issimo-gc", version = "0.1.0" }
+issimo-gc-derive = { path = "crates/issimo-gc-derive", version = "0.1.0" }
 libm = "0.2"
 portable-atomic-util = { version = "0.2", default-features = false, features = ["alloc"] }
 thiserror = { version = "2.0", default-features = false }
-
-[package]
-name = "issimo"
-description = "Stackless Lua VM implemented in pure Rust"
-readme = "README.md"
-version.workspace = true
-edition.workspace = true
-authors.workspace = true
-license.workspace = true
-repository.workspace = true
-
-[features]
-default = ["compiler"]
-# Everything that is required to load source code. This is not used by firmware that only runs bytecode.
-compiler = ["dep:hashbrown"]
-
-[dependencies]
-allocator-api2.workspace = true
-anyhow.workspace = true
-critical-section.workspace = true
-gc-arena.workspace = true
-hashbrown = { workspace = true, optional = true }
-libm.workspace = true
-thiserror.workspace = true
-
-[target.'cfg(not(target_has_atomic = "ptr"))'.dependencies]
-portable-atomic-util.workspace = true
-
-[dev-dependencies]
-critical-section = { workspace = true, features = ["std"] }
