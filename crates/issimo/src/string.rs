@@ -212,6 +212,7 @@ impl<'gc> String<'gc> {
     }
 
     /// Equivalent to `self == other`, but faster as it can use the stored hashes.
+    #[inline]
     pub fn fast_eq(self, other: String<'gc>) -> bool {
         Gc::ptr_eq(self.0, other.0)
             || (self.stored_hash() == other.stored_hash() && self.as_bytes() == other.as_bytes())

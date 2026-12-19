@@ -49,6 +49,8 @@ The first version of issimo. These are all changes since it was forked from picc
 
 - The VM is about twice as fast, and simple loops three to four times. `FunctionPrototype::constants` contains
   `Value`s
+- Conditions with `and`, `or`, and `not` are compiled to jumps, and fields with a constant name are found faster. Scripts
+  have to be compiled again to benefit from the first one, the format of the bytecode is the same
 - Callbacks are called directly by the VM, which is about twice as fast. They have about 1KB less of the native stack
   available
 - Every entry in the map part of a table needs 16 bytes instead of 20, and in the array part 5 instead of 8.

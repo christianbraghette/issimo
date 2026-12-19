@@ -305,6 +305,20 @@ pub enum Operation {
 ///
 /// These are not ranges, because the compiler would then need two jumps to get to the code of an operation.
 macro_rules! tag {
+    // Only those where the key is a register or a constant. Arithmetic operations and comparisons are not separated
+    // in the same way, this makes the VM slower because the compiler needs more registers for it.
+    (GetTable, register) => {
+        0x20
+    };
+    (GetTable, constant) => {
+        0x22
+    };
+    (SetTable, register) => {
+        0x2c | 0x2e
+    };
+    (SetTable, constant) => {
+        0x2d | 0x2f
+    };
     (Move) => {
         0x00
     };
@@ -1052,6 +1066,13 @@ impl OpCode {
         })
     }
 
+    /// The offset of a [`Operation::Jump`] that does not close any upvalues.
+    #[inline(always)]
+    pub(crate) fn simple_jump(self) -> Option<i16> {
+        const SIMPLE_JUMP: u16 = 0xff00 | tag!(Jump);
+        (self.0 as u16 == SIMPLE_JUMP).then_some(self.wide_operand() as i16)
+    }
+
     #[inline(always)]
     pub(crate) fn tag(self) -> u8 {
         self.0 as u8
@@ -1076,5 +1097,31 @@ impl OpCode {
         } else {
             RCIndex::Register(RegisterIndex(index))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simple_jump() {
+        let jump = |offset, close_upvalues| {
+            OpCode::encode(Operation::Jump {
+                offset,
+                close_upvalues,
+            })
+            .simple_jump()
+        };
+        for offset in [0, 1, -1, 300, i16::MIN, i16::MAX] {
+            assert_eq!(jump(offset, Opt254::none()), Some(offset));
+            assert_eq!(jump(offset, Opt254::try_some(0).unwrap()), None);
+            assert_eq!(jump(offset, Opt254::try_some(254).unwrap()), None);
+        }
+        let other = Operation::Move {
+            dest: RegisterIndex(255),
+            source: RegisterIndex(0),
+        };
+        assert_eq!(OpCode::encode(other).simple_jump(), None);
     }
 }

@@ -13,21 +13,21 @@ Millions of instructions, `opt-level = "s"`, less is better. Both count fuel.
 
 | Benchmark  | issimo | wasmi | issimo / wasmi | Content                                         |
 | ---------- | -----: | ----: | -------------: | ----------------------------------------------- |
-| fib        |   48.5 |  26.0 |            1.9 | Function calls                                  |
-| integers   |   48.0 |  72.5 |            0.7 | Integer arithmetic                              |
-| floats     |   41.1 |  19.5 |            2.1 | Mandelbrot set                                  |
-| objects    |   10.7 |   5.2 |            2.1 | 300 small tables, or structs                    |
-| sieve      |   27.3 |  36.6 |            0.7 | Table, or array in linear memory                |
-| heapsort   |   17.1 |  13.0 |            1.3 | The same with reads and comparisons             |
-| strings    |    6.7 |  23.9 |            0.3 | Formatting, issimo does this in native code     |
-| host calls |   17.8 |  14.8 |            1.2 | Calls of a Rust function                        |
+| fib        |   48.0 |  26.0 |            1.8 | Function calls                                  |
+| integers   |   49.1 |  72.5 |            0.7 | Integer arithmetic                              |
+| floats     |   32.9 |  19.5 |            1.7 | Mandelbrot set                                  |
+| objects    |    8.5 |   5.2 |            1.7 | 300 small tables, or structs                    |
+| sieve      |   27.1 |  36.6 |            0.7 | Table, or array in linear memory                |
+| heapsort   |   14.4 |  13.0 |            1.1 | The same with reads and comparisons             |
+| strings    |    6.6 |  23.9 |            0.3 | Formatting, issimo does this in native code     |
+| host calls |   17.7 |  14.8 |            1.2 | Calls of a Rust function                        |
 
-With `opt-level = 3`, wasmi needs 3 to 19% less instructions. issimo needs 5 to 19% less for calls, objects, and
-strings, but loops with arithmetic or arrays are not faster, or even up to 3% slower.
+With `opt-level = 3`, wasmi needs 3 to 19% less instructions. issimo needs 13 to 19% less for strings and calls of Rust
+functions, but for everything else the difference is at most 5%.
 
 |                                   | issimo  | wasmi                                       |
 | --------------------------------- | ------: | ------------------------------------------- |
-| Added to the firmware, `"s"`      | 278KB   | 756KB                                       |
+| Added to the firmware, `"s"`      | 292KB   | 756KB                                       |
 | Added to the firmware, `3`        | 379KB   | 859KB                                       |
 | Heap after loading                | 19.5KB  | 78.9KB, 65.5KB of it are the linear memory  |
 | Highest heap usage                | 110.8KB | 91.0KB                                      |

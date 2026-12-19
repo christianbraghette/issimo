@@ -406,6 +406,58 @@ impl<'gc> RawTable<'gc> {
         }
     }
 
+    /// The same as `get` with a string, which is the most common case for constant keys.
+    #[inline(never)]
+    pub(crate) fn get_field(&self, key: String<'gc>) -> Value<'gc> {
+        match self.find_field(key) {
+            Some(node) => node.value(),
+            None => Value::Nil,
+        }
+    }
+
+    /// The same as `replace` with a string.
+    #[inline(never)]
+    pub(crate) fn replace_field(&mut self, key: String<'gc>, value: Value<'gc>) -> bool {
+        // The key must be changed when an entry is removed, which is done by `set`.
+        if value.is_nil() {
+            return false;
+        }
+        let Some(index) = self.find_field_index(key) else {
+            return false;
+        };
+        let node = &mut self.nodes[index];
+        let is_present = node.has_value();
+        if is_present {
+            node.set_value(value);
+        }
+        is_present
+    }
+
+    #[inline]
+    fn find_field(&self, key: String<'gc>) -> Option<&Node<'gc>> {
+        self.find_field_index(key).map(|i| &self.nodes[i])
+    }
+
+    /// Find the node for a string, but only if it is not dead.
+    #[inline(always)]
+    fn find_field_index(&self, key: String<'gc>) -> Option<usize> {
+        let nodes = &self.nodes[..];
+        let mut i = ((key.stored_hash() as u64 * nodes.len() as u64) >> 32) as usize;
+        // This also fails if there are no nodes at all.
+        let mut node = nodes.get(i)?;
+        loop {
+            if node.key_tag == KeyTag::Live(Tag::String) {
+                // SAFETY: the payload always matches the tag.
+                let other = unsafe { node.key.live.string };
+                if other.fast_eq(key) {
+                    return Some(i);
+                }
+            }
+            i = node.next.checked_sub(1)? as usize;
+            node = &nodes[i];
+        }
+    }
+
     /// Change the value of an entry which already exists. Does nothing if there is none, and returns false.
     #[inline]
     pub(crate) fn replace(&mut self, key: Value<'gc>, value: Value<'gc>) -> bool {
@@ -1120,6 +1172,21 @@ mod tests {
                         let replaced = table.set_raw(&ctx, key, value).unwrap();
                         assert_eq!(replaced.to_integer(), old);
                         assert_eq!(table.get_raw(key).to_integer(), model.get(&k).copied());
+                        if let Value::String(field) = key {
+                            let mut state = table.into_inner().borrow_mut(&ctx);
+                            let raw_table = &mut state.raw_table;
+                            let value = raw_table.get_field(field);
+                            assert_eq!(value.to_integer(), model.get(&k).copied());
+                            // Never adds or removes an entry
+                            assert!(!raw_table.replace_field(field, Value::Nil));
+                            let new_value = v.wrapping_add(1);
+                            let replaced = raw_table.replace_field(field, new_value.into());
+                            assert_eq!(replaced, !value.is_nil());
+                            if replaced {
+                                assert_eq!(raw_table.get(key).to_integer(), Some(new_value));
+                                model.insert(k, new_value);
+                            }
+                        }
                     }
 
                     let mut entries: Vec<(Integer, Integer)> = table

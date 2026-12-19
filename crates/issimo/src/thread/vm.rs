@@ -3,7 +3,7 @@ use crate::{
     num::{
         ceil, floor, integer_floor_div, integer_modulo, number_modulo, number_to_integer, Unsigned,
     },
-    opcode::{operation, tag, OpCode, Operation, RCIndex},
+    opcode::{operation, tag, OpCode, Operands, Operation, RCIndex},
     table::{NextValue, RawTable},
     thread::thread::{AfterCall, MetaReturn},
     types::{RegisterIndex, UpValueDescriptor, VarCount},
@@ -134,6 +134,17 @@ pub(super) fn run_vm<'gc>(
             }};
         }
 
+        // The end of a test. Nearly always there is a jump after it, which is then executed immediately.
+        macro_rules! skip_or_jump {
+            ($skip:expr) => {
+                if $skip {
+                    pc += 1;
+                } else if let Some(offset) = opcodes[pc].simple_jump() {
+                    pc = add_offset(pc + 1, offset);
+                }
+            };
+        }
+
         macro_rules! compare {
             ($skip_if:expr, $left:expr, $right:expr, $slow:path, $op:tt) => {{
                 let (left, right) = (rc!($left), rc!($right));
@@ -153,9 +164,7 @@ pub(super) fn run_vm<'gc>(
                         }
                     },
                 };
-                if result == $skip_if {
-                    pc += 1;
-                }
+                skip_or_jump!(result == $skip_if);
             }};
         }
 
@@ -225,20 +234,29 @@ pub(super) fn run_vm<'gc>(
                     registers.stack_frame[dest.0 as usize] = Value::Table(table);
                 }
 
-                tag!(GetTable) => {
-                    let Operation::GetTable { dest, table, key } = operation!(GetTable, op) else {
-                        unreachable!()
-                    };
-                    let table = registers.stack_frame[table.0 as usize];
-                    let key = rc!(key);
+                tag!(GetTable, register) => {
+                    let Operands { a, b, c } = op.operands();
+                    let table = registers.stack_frame[b as usize];
+                    let key = registers.stack_frame[c as usize];
                     if let Some(value) = get_present(table, key) {
-                        registers.stack_frame[dest.0 as usize] = value;
+                        registers.stack_frame[a as usize] = value;
                     } else {
-                        finish!(dest, check!(meta_ops::index(ctx, table, key)));
+                        finish!(RegisterIndex(a), check!(meta_ops::index(ctx, table, key)));
                     }
                 }
 
-                tag!(SetTable) => {
+                tag!(GetTable, constant) => {
+                    let Operands { a, b, c } = op.operands();
+                    let table = registers.stack_frame[b as usize];
+                    let key = constants[c as usize];
+                    if let Some(value) = get_present_constant(table, key) {
+                        registers.stack_frame[a as usize] = value;
+                    } else {
+                        finish!(RegisterIndex(a), check!(meta_ops::index(ctx, table, key)));
+                    }
+                }
+
+                tag!(SetTable, register) => {
                     let Operation::SetTable { table, key, value } = operation!(SetTable, op) else {
                         unreachable!()
                     };
@@ -258,6 +276,26 @@ pub(super) fn run_vm<'gc>(
                     }
                 }
 
+                tag!(SetTable, constant) => {
+                    let Operation::SetTable { table, key, value } = operation!(SetTable, op) else {
+                        unreachable!()
+                    };
+                    let table = registers.stack_frame[table.0 as usize];
+                    let key = rc!(key);
+                    let value = rc!(value);
+                    if replace_present_constant(ctx, table, key, value) {
+                        // This is the most common case.
+                    } else if let Some(call) = check!(meta_ops::new_index(ctx, table, key, value)) {
+                        frame!().call_meta_function(
+                            ctx,
+                            call.function,
+                            &call.args,
+                            MetaReturn::None,
+                        )?;
+                        next_frame!();
+                    }
+                }
+
                 tag!(GetUpTable) => {
                     let Operation::GetUpTable { dest, table, key } = operation!(GetUpTable, op)
                     else {
@@ -265,7 +303,7 @@ pub(super) fn run_vm<'gc>(
                     };
                     let table = registers.get_upvalue(&ctx, current_upvalues[table.0 as usize]);
                     let key = rc!(key);
-                    if let Some(value) = get_present(table, key) {
+                    if let Some(value) = get_present_constant(table, key) {
                         registers.stack_frame[dest.0 as usize] = value;
                     } else {
                         finish!(dest, check!(meta_ops::index(ctx, table, key)));
@@ -280,7 +318,7 @@ pub(super) fn run_vm<'gc>(
                     let table = registers.get_upvalue(&ctx, current_upvalues[table.0 as usize]);
                     let key = rc!(key);
                     let value = rc!(value);
-                    if replace_present(ctx, table, key, value) {
+                    if replace_present_constant(ctx, table, key, value) {
                         // This is the most common case.
                     } else if let Some(call) = check!(meta_ops::new_index(ctx, table, key, value)) {
                         frame!().call_meta_function(
@@ -377,9 +415,7 @@ pub(super) fn run_vm<'gc>(
                         unreachable!()
                     };
                     let value = registers.stack_frame[value.0 as usize];
-                    if value.to_bool() == is_true {
-                        pc += 1;
-                    }
+                    skip_or_jump!(value.to_bool() == is_true);
                 }
 
                 tag!(TestSet) => {
@@ -513,7 +549,7 @@ pub(super) fn run_vm<'gc>(
                     let table = registers.stack_frame[table.0 as usize];
                     let key = rc!(key);
                     registers.stack_frame[base.0 as usize + 1] = table;
-                    if let Some(value) = get_present(table, key) {
+                    if let Some(value) = get_present_constant(table, key) {
                         registers.stack_frame[base.0 as usize] = value;
                     } else {
                         finish!(base, check!(meta_ops::index(ctx, table, key)));
@@ -803,6 +839,18 @@ fn get_present<'gc>(table: Value<'gc>, key: Value<'gc>) -> Option<Value<'gc>> {
     }
 }
 
+/// The same, but faster for strings. Nearly all constant keys are the name of a field.
+#[inline]
+fn get_present_constant<'gc>(table: Value<'gc>, key: Value<'gc>) -> Option<Value<'gc>> {
+    match (table, key) {
+        (Value::Table(table), Value::String(key)) => {
+            let value = table.into_inner().borrow().raw_table.get_field(key);
+            Some(value).filter(|v| !v.is_nil())
+        }
+        _ => get_present(table, key),
+    }
+}
+
 /// Change a value in a table if there is already one, so that metatables don't matter.
 #[inline]
 fn replace_present<'gc>(
@@ -817,6 +865,23 @@ fn replace_present<'gc>(
             state.raw_table.replace(key, value)
         }
         _ => false,
+    }
+}
+
+/// The same, but faster for strings.
+#[inline]
+fn replace_present_constant<'gc>(
+    ctx: Context<'gc>,
+    table: Value<'gc>,
+    key: Value<'gc>,
+    value: Value<'gc>,
+) -> bool {
+    match (table, key) {
+        (Value::Table(table), Value::String(key)) => {
+            let mut state = table.into_inner().borrow_mut(&ctx);
+            state.raw_table.replace_field(key, value)
+        }
+        _ => replace_present(ctx, table, key, value),
     }
 }
 

@@ -372,3 +372,34 @@ do
         }
     ))
 end
+
+-- Constant names of fields, which are the same as strings that are created while running. Long ones are not interned.
+do
+    local t = { short = 1 }
+    t.a_name_that_is_longer_than_the_limit_for_interned_strings = 2
+    local long = "a_name_that_is_longer_than_" .. "the_limit_for_interned_" .. tostring("strings")
+    assert(t[long] == 2 and t["sh" .. tostring("ort")] == 1)
+    t[long] = 3
+    assert(t.a_name_that_is_longer_than_the_limit_for_interned_strings == 3)
+    t.a_name_that_is_longer_than_the_limit_for_interned_strings = nil
+    t.short = nil
+    assert(t[long] == nil and t.short == nil and next(t) == nil)
+    t[long] = 4
+    t.short = 5
+    assert(t.a_name_that_is_longer_than_the_limit_for_interned_strings == 4 and t.short == 5)
+    assert(({}).missing == nil and ({ 1, 2 }).missing == nil and ({ other = 1 }).missing == nil)
+
+    -- Metamethods are only called if there is no value.
+    local calls = 0
+    local m = setmetatable({ present = 1 }, {
+        __index = function(_, k) calls = calls + 1 return k end,
+        __newindex = function(t, k, v) calls = calls + 1 rawset(t, k, v) end,
+    })
+    assert(m.present == 1 and calls == 0)
+    m.present = 2
+    assert(m.present == 2 and calls == 0 and m.absent == "absent" and calls == 1)
+    m.absent = 3
+    assert(m.absent == 3 and calls == 2)
+    m.absent = nil
+    assert(m.absent == "absent" and calls == 3)
+end
