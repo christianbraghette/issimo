@@ -1,0 +1,32 @@
+[package]
+name = "issimo-esp32-bench"
+description = "Compares `issimo` with the WebAssembly interpreter wasmi on an emulated ESP32-S3"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[features]
+# Leave one of them out to see how much flash memory the other one needs.
+default = ["lua", "wasm"]
+lua = ["dep:issimo"]
+wasm = ["dep:wasmi"]
+
+[dependencies]
+critical-section = "1.2"
+esp-alloc = { version = "=0.9.0", features = ["esp32s3", "internal-heap-stats"] }
+esp-bootloader-esp-idf = { version = "=0.4.0", features = ["esp32s3"] }
+esp-hal = { version = "=1.0.0", features = ["esp32s3", "unstable"] }
+esp-println = { version = "=0.16.1", features = ["esp32s3"] }
+esp-rom-sys = { version = "=0.1.3", features = ["esp32s3"] }
+issimo = { path = "../../crates/issimo", optional = true }
+wasmi = { version = "=2.0.5", default-features = false, features = ["stable", "validate", "auto-dispatch", "libm"], optional = true }
+
+[build-dependencies]
+issimo-luac = { path = "../../crates/issimo-luac" }
+
+[profile.release]
+opt-level = "s"
+lto = true
