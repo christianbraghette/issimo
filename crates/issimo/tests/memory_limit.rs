@@ -25,6 +25,9 @@ const ENDLESS: &[(&str, &str)] = &[
     ("insert", "local t = {} while true do table.insert(t, 1.5) end"),
     ("unpack", "local t = {} while true do for i = 1, 100 do t[#t + 1] = i end local n = select('#', table.unpack(t)) end"),
     ("upper", "local s = 'abcdefgh' while true do s = string.upper(s) .. string.reverse(s) end"),
+    ("pack", "local s = 'abcdefgh' while true do s = string.pack('s4z', s:gsub('%z', ' '), 'a') .. s end"),
+    ("pack large", "string.pack('c2000000000', '')"),
+    ("unpack strings", "local s, f, t = ('a'):rep(200), ('c50'):rep(4), {} while true do t[#t + 1] = { string.unpack(f, s) } end"),
 ];
 
 /// Runs all of the above in the same `Lua`, and checks that nothing else is affected.

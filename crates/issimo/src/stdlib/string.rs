@@ -101,6 +101,7 @@ pub fn load_string<'gc>(ctx: Context<'gc>) {
     );
 
     super::format::load_format(ctx, string);
+    super::pack::load_pack(ctx, string);
     super::search::load_search(ctx, string);
 
     let metatable = Table::new(&ctx);

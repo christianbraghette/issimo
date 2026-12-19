@@ -62,9 +62,13 @@ There are two additional functions, which do not exist in PUC-Rio Lua:
 
 ### `string`
 
-`byte`, `char`, `find`, `format`, `gmatch`, `gsub`, `len`, `lower`, `match`, `rep`, `reverse`, `sub`, `upper`
+`byte`, `char`, `find`, `format`, `gmatch`, `gsub`, `len`, `lower`, `match`, `pack`,
+`packsize`, `rep`, `reverse`, `sub`, `unpack`, `upper`
 
-Missing: `dump`, `pack`, `packsize`, `unpack`
+Missing: `dump`
+
+The formats of `string.pack` have the sizes of a 32-bit system on every platform: `i`, `l`, `j`, `T`, `f`, and `n` have
+4 bytes, and `d` has 8. Larger integers like `i8` work if the value fits into 32 bits.
 
 Patterns can be paused like any other code, and there is no limit for their complexity.
 

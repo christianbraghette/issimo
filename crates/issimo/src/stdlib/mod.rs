@@ -5,6 +5,7 @@ mod io;
 #[cfg(feature = "compiler")]
 mod load;
 mod math;
+mod pack;
 mod pattern;
 mod search;
 mod string;
