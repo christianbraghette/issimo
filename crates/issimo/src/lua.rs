@@ -12,7 +12,7 @@ use crate::{
     finalizers::Finalizers,
     meta_ops::MetaMethod,
     stash::{Fetchable, Stashable},
-    stdlib::{load_base, load_coroutine, load_math, load_string, load_table},
+    stdlib::{load_base, load_coroutine, load_math, load_string, load_table, load_utf8},
     string::InternedStringSet,
     thread::BadThreadMode,
     Callback, Closure, Error, ExternError, FromMultiValue, FromValue, Fuel, Interrupt, IntoValue,
@@ -244,6 +244,9 @@ impl Lua {
     ///   - `load_math`
     ///   - `load_string`
     ///   - `load_table`
+    ///   - `load_utf8`
+    ///
+    /// To make the firmware smaller, call only some of these functions, see [`stdlib`](crate::stdlib).
     pub fn load_core(&mut self) {
         self.enter(|ctx| {
             load_base(ctx);
@@ -251,6 +254,7 @@ impl Lua {
             load_math(ctx);
             load_string(ctx);
             load_table(ctx);
+            load_utf8(ctx);
         })
     }
 

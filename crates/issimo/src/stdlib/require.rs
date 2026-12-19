@@ -22,7 +22,7 @@ pub fn load_require<'gc>(
 
     let loaded = Table::new(&ctx);
     loaded.set_field(ctx, "_G", ctx.globals());
-    for name in ["coroutine", "math", "string", "table"] {
+    for name in ["coroutine", "math", "string", "table", "utf8"] {
         if let library @ Value::Table(_) = ctx.get_global_value(name) {
             loaded.set_field(ctx, name, library);
         }

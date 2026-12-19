@@ -44,6 +44,7 @@ The first version of issimo. These are all changes since it was forked from picc
 
 - Variables with the attribute `<close>`, weak tables, and `__gc`, `__close`, `__name`, and `__metatable`
 - Methods of strings, `string.find`, `format`, `gmatch`, `gsub`, `match`, `pack`, `packsize`, `rep`, and `unpack`
+- The `utf8` library
 - `load`, `rawequal`, `xpcall`, `_G`, all options of `collectgarbage`, and `coroutine.close`, `isyieldable`, and `wrap`
 - `ErrorMessage`, `Execution::error_with_position`, `Context::set_string_metatable`, and
   `Table::set_metatable_with_fields`

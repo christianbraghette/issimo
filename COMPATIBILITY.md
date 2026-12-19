@@ -87,11 +87,15 @@ Patterns can be paused like any other code, and there is no limit for their comp
 Everything is available. `math.random` always starts with the same seed, use `math.randomseed` with a value that is
 provided by the firmware.
 
+### `utf8`
+
+Everything is available.
+
 ### Other libraries
 
 `package` only contains `loaded`, and only exists together with `require`.
 
-`debug`, `io`, `os`, and `utf8` do not exist. `io` and `os` depend on an operating system, so a
+`debug`, `io`, and `os` do not exist. `io` and `os` depend on an operating system, so a
 firmware should provide its own functions for files, time, and similar things.
 
 ## Not planned
