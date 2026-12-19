@@ -25,6 +25,7 @@ use esp_hal::{
 };
 use esp_println::println;
 use issimo::{
+    bytecode::Bytecode,
     Callback, Closure, Executor, ExternError, Fuel, Interrupt, Lua, StashedClosure,
     StashedExecutor, Table, Value,
 };
@@ -201,6 +202,9 @@ fn require_from_flash() {
         let script = SCRIPTS.iter().find(|s| s.name == name)?;
         Some(script.bytecode)
     });
+    let script = SCRIPTS.iter().find(|s| s.name == "sort").unwrap();
+    let missing = lua.missing_imports(Bytecode::verify(script.bytecode).unwrap());
+    assert!(missing.is_empty(), "{}", missing[0]);
     let source = "assert(require('type') == true and package.loaded.type == true)
         assert(not pcall(require, 'missing'))";
     let closure = lua.load(None, source.as_bytes());

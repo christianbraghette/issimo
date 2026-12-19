@@ -4,9 +4,11 @@ use core::{cell::RefCell, pin::Pin};
 use issimo_gc::{Collect, Rootable};
 
 use crate::{
-    bytecode::Import, string_utils::display_utf8_lossy, thread::string_error, BoxSequence,
-    BytecodeError, Callback, CallbackReturn, Closure, Context, Error, Execution, FromValue,
-    Sequence, SequencePoll, Stack, String, Table, TypeError, Value,
+    bytecode::{Bytecode, Import, MissingImport},
+    string_utils::display_utf8_lossy,
+    thread::string_error,
+    BoxSequence, BytecodeError, Callback, CallbackReturn, Closure, Context, Error, Execution,
+    FromValue, Sequence, SequencePoll, Stack, String, Table, TypeError, Value,
 };
 
 /// Load the `require` function and `package.loaded`, using the given function to find modules.
@@ -122,6 +124,59 @@ pub(crate) fn has_import<'gc>(ctx: Context<'gc>, import: Import) -> bool {
                 .clone();
             field(loaded, name).to_bool() || finder.is_some_and(|find| find(name).is_some())
         }
+    }
+}
+
+/// See [`Lua::missing_imports`](crate::Lua::missing_imports).
+pub(crate) fn missing_imports<'a>(
+    ctx: Context<'_>,
+    script: Bytecode<'a>,
+) -> Vec<MissingImport<'a>> {
+    let finder = ctx
+        .singleton::<Rootable![ModuleFinder]>()
+        .0
+        .borrow()
+        .clone();
+    let mut missing = Vec::new();
+    // All modules that were found, including those that can't be used. Every one of them is only checked once.
+    let mut modules: Vec<(&'a str, Option<Bytecode<'a>>)> = Vec::new();
+    let mut next = 0;
+    let mut needed_by = None;
+    let mut current = Some(script);
+    loop {
+        for import in current.iter().flat_map(|bytecode| bytecode.imports()) {
+            let mut error = None;
+            if let Import::Module(name) = import {
+                if modules.iter().any(|(module, _)| *module == name) {
+                    continue;
+                }
+                if let Some(data) = finder.as_ref().and_then(|find| find(name)) {
+                    match Bytecode::verify(data) {
+                        Ok(bytecode) => {
+                            modules.push((name, Some(bytecode)));
+                            continue;
+                        }
+                        Err(err) => {
+                            modules.push((name, None));
+                            error = Some(err);
+                        }
+                    }
+                }
+            }
+            if error.is_some() || !has_import(ctx, import) {
+                missing.push(MissingImport {
+                    import,
+                    needed_by,
+                    error,
+                });
+            }
+        }
+        let Some(&(name, bytecode)) = modules.get(next) else {
+            return missing;
+        };
+        next += 1;
+        needed_by = Some(name);
+        current = bytecode;
     }
 }
 

@@ -272,7 +272,8 @@ impl<'a> Bytecode<'a> {
 /// - Globals and fields that the script assigns itself.
 /// - Optional things, where the script tests if they exist: `if set_led then`, `string.pack or other`, or
 ///   `pcall(require, "com.acme.display")`.
-/// - The imports of other modules, they are in the bytecode of these modules.
+/// - The imports of other modules, they are in the bytecode of these modules. Use
+///   [`Lua::missing_imports`](crate::Lua::missing_imports) to also check these.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum Import<'a> {
     /// `require("com.acme.bme280")`
@@ -294,6 +295,29 @@ impl fmt::Display for Import<'_> {
                 field: Some(field),
             } => write!(f, "global '{name}.{field}'"),
         }
+    }
+}
+
+/// Something that is not available to a script, see [`Lua::missing_imports`](crate::Lua::missing_imports).
+#[derive(Debug)]
+pub struct MissingImport<'a> {
+    pub import: Import<'a>,
+    /// The name of the module that needs it, or `None` if it is the script itself.
+    pub needed_by: Option<&'a str>,
+    /// The reason why a module can't be used, if the firmware has found it.
+    pub error: Option<BytecodeError>,
+}
+
+impl fmt::Display for MissingImport<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.import)?;
+        if let Some(module) = self.needed_by {
+            write!(f, ", needed by module '{module}'")?;
+        }
+        if let Some(error) = &self.error {
+            write!(f, ": {error}")?;
+        }
+        Ok(())
     }
 }
 

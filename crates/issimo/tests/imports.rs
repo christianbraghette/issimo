@@ -2,7 +2,7 @@
 
 use issimo::{
     bytecode::{compile, Bytecode, CompileOptions, Import},
-    Lua,
+    Executor, Lua,
 };
 
 fn with_imports<R>(source: &str, strip: bool, f: impl FnOnce(Vec<Import>) -> R) -> R {
@@ -151,4 +151,79 @@ fn available() {
         ),
         ["module 'b'"],
     );
+}
+
+fn bytecode(source: &str) -> &'static [u8] {
+    let data = compile(source.as_bytes(), CompileOptions::default()).unwrap();
+    let words: Vec<u32> = data
+        .chunks_exact(4)
+        .map(|b| u32::from_ne_bytes(b.try_into().unwrap()))
+        .collect();
+    let words: &'static [u32] = words.leak();
+    unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), words.len() * 4) }
+}
+
+#[test]
+fn missing_in_modules() {
+    let modules = [
+        (
+            "sensor",
+            "local i2c = require('bus') return i2c.read(gpio.pin)",
+        ),
+        // These need each other, but not while they are loaded.
+        (
+            "bus",
+            "return { read = function() return require('sensor'), wire.read() end }",
+        ),
+        (
+            "display",
+            "require('font') require('string') return string.format",
+        ),
+        ("uses_broken", "require('broken') require('old')"),
+        ("fine", "require('bus2') return math.abs"),
+        ("bus2", "return pcall(require, 'optional')"),
+    ]
+    .map(|(name, source)| (name, bytecode(source)));
+    let old: &'static [u32] = vec![u32::from_le_bytes(*b"\x1bpLc"), 1].leak();
+
+    let mut lua = Lua::core();
+    let missing = |lua: &mut Lua, source: &str| {
+        let script = Bytecode::verify(bytecode(source)).unwrap();
+        let missing = lua.missing_imports(script);
+        missing.iter().map(|m| m.to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        missing(&mut lua, "require('fine')"),
+        ["module 'fine'", "global 'require'"],
+    );
+
+    lua.load_require(move |name| match name {
+        "broken" => Some(issimo::include_bytecode!("imports.rs")),
+        "old" => Some(unsafe { std::slice::from_raw_parts(old.as_ptr().cast(), 8) }),
+        _ => modules.iter().find(|(n, _)| *n == name).map(|(_, b)| *b),
+    });
+    assert_eq!(missing(&mut lua, "return math.abs"), [""; 0]);
+    assert_eq!(missing(&mut lua, "require('fine')"), [""; 0]);
+    assert_eq!(
+        missing(&mut lua, "require('sensor') require('display') led.on()"),
+        [
+            "global 'led.on'",
+            "module 'font', needed by module 'display'",
+            "global 'gpio.pin', needed by module 'sensor'",
+            "global 'wire.read', needed by module 'bus'",
+        ],
+    );
+    assert_eq!(
+        missing(&mut lua, "require('uses_broken') require('broken')"),
+        [
+            "module 'broken': not a bytecode file",
+            "module 'old', needed by module 'uses_broken': bytecode has version 1, but version 4 is required",
+        ],
+    );
+    // Modules that were added by the firmware don't have any bytecode.
+    let source = "package.loaded.font = {} package.loaded.gone = nil";
+    let closure = lua.load(None, source.as_bytes()).unwrap();
+    let executor = lua.enter(|ctx| ctx.stash(Executor::start(ctx, ctx.fetch(&closure).into(), ())));
+    lua.execute::<()>(&executor).unwrap();
+    assert_eq!(missing(&mut lua, "require('display')"), [""; 0]);
 }

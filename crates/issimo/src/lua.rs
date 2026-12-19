@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 use core::{cell::Cell, future, ops, task::Poll};
 
 use issimo_gc::{
@@ -8,7 +9,7 @@ use issimo_gc::{
 };
 
 use crate::{
-    bytecode::{BytecodeError, Import},
+    bytecode::{Bytecode, BytecodeError, Import, MissingImport},
     finalizers::Finalizers,
     meta_ops::MetaMethod,
     stash::{Fetchable, Stashable},
@@ -285,10 +286,23 @@ impl Lua {
     ///
     /// Use this with [`Bytecode::imports`](crate::bytecode::Bytecode::imports) when installing a script, with a
     /// `Lua` instance that has the same functions as the one which is going to run it. For a module, this calls
-    /// the function given to [`Lua::load_require`]. The module can have other imports, which have to be checked
-    /// separately. Fields of tables with a metatable are always available, as it may create them.
+    /// the function given to [`Lua::load_require`]. The module can have other imports, use
+    /// [`Lua::missing_imports`] to check all of them. Fields of tables with a metatable are always available, as it may create them.
     pub fn has_import(&mut self, import: Import) -> bool {
         self.enter(|ctx| crate::stdlib::has_import(ctx, import))
+    }
+
+    /// Find everything that a script needs but is not available, without running any Lua code.
+    ///
+    /// This also checks all modules that it needs, the modules that they need, and so on. Their bytecode is
+    /// provided by the function given to [`Lua::load_require`], and is verified. If the result is empty, the
+    /// script can be installed. Otherwise install the missing modules and call this again, as they can need
+    /// other ones.
+    ///
+    /// Globals that are created by one script or module and used by another one are reported as missing. Modules
+    /// should return their functions instead. See [`Import`] for what else is not known before running a script.
+    pub fn missing_imports<'a>(&mut self, script: Bytecode<'a>) -> Vec<MissingImport<'a>> {
+        self.enter(|ctx| crate::stdlib::missing_imports(ctx, script))
     }
 
     /// Size of all memory used by this Lua context.

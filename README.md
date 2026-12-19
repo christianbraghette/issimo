@@ -197,12 +197,13 @@ script when it is installed, and not after running half of it:
 
 ```rust,ignore
 let bytecode = Bytecode::verify(script)?;
-for import in bytecode.imports() {
-    if !lua.has_import(import) {
-        println!("not available: {import}"); // module 'com.acme.bme280', or global 'string.pack'
-    }
+for missing in lua.missing_imports(bytecode) {
+    println!("not available: {missing}"); // global 'i2c.read', needed by module 'com.acme.bme280'
 }
 ```
+
+This also checks the modules that the script needs, and the modules that they need. `Bytecode::imports` is the list
+of a single script, for example to show it to the user.
 
 `issimo-luac --imports main.luac` shows the same list on a computer. Anything that a script tests before using it is
 optional and not in the list, like `if set_led then` or `pcall(require, "com.acme.display")`. Scripts can also access
