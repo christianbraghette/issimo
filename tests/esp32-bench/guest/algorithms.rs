@@ -43,6 +43,45 @@ pub fn floats(n: i32) -> i32 {
     inside
 }
 
+#[derive(Copy, Clone)]
+struct Object {
+    x: i32,
+    y: i32,
+    vx: i32,
+    vy: i32,
+    active: bool,
+}
+
+pub fn objects(n: i32) -> i32 {
+    const EMPTY: Object = Object {
+        x: 0,
+        y: 0,
+        vx: 0,
+        vy: 0,
+        active: false,
+    };
+    static mut OBJECTS: [Object; 300] = [EMPTY; 300];
+    let objects = unsafe { &mut *addr_of_mut!(OBJECTS) };
+    for (o, i) in objects.iter_mut().zip(1..) {
+        *o = Object {
+            x: i,
+            y: 0,
+            vx: i % 7 - 3,
+            vy: i % 5 - 2,
+            active: i % 3 != 0,
+        };
+    }
+    for _ in 0..n {
+        for o in objects.iter_mut() {
+            if o.active {
+                o.x += o.vx;
+                o.y += o.vy;
+            }
+        }
+    }
+    objects.iter().fold(0, |sum, o| (sum ^ o.x) + o.y)
+}
+
 const SIZE: usize = 5000;
 
 pub fn sieve(n: i32) -> i32 {

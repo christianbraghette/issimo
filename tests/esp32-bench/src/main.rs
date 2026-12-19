@@ -38,6 +38,7 @@ const BENCHMARKS: &[(&str, i32)] = &[
     ("fib", 22),
     ("integers", 100_000),
     ("floats", 40),
+    ("objects", 20),
     ("sieve", 5),
     ("heapsort", 1000),
     ("strings", 2000),
@@ -62,6 +63,7 @@ fn native(name: &str, n: i32) -> i32 {
         "fib" => algorithms::fib(n),
         "integers" => algorithms::integers(n),
         "floats" => algorithms::floats(n),
+        "objects" => algorithms::objects(n),
         "sieve" => algorithms::sieve(n),
         "heapsort" => algorithms::heapsort(n),
         "strings" => algorithms::strings(n),
@@ -92,12 +94,43 @@ fn run<T>(engine: &str, load: impl FnOnce() -> T, mut call: impl FnMut(&mut T, &
     }
 }
 
+/// Prints how much memory different tables need, without any garbage.
+#[cfg(feature = "lua")]
+fn lua_memory(bytecode: &'static [u8]) {
+    use issimo::{Executor, Function, Lua};
+
+    let mut lua = Lua::core();
+    lua.gc_collect();
+    println!(
+        "issimo memory: {} program: standard library",
+        lua.total_memory()
+    );
+    let closure = lua.load_bytecode(bytecode).unwrap();
+    let executor = lua.enter(|ctx| ctx.stash(Executor::start(ctx, ctx.fetch(&closure).into(), ())));
+    lua.execute::<()>(&executor).unwrap();
+    for name in ["keep_objects", "keep_array"] {
+        lua.gc_collect();
+        let before = lua.total_memory();
+        let executor = lua.enter(|ctx| {
+            let function: Function = ctx.get_global(name).unwrap();
+            ctx.stash(Executor::start(ctx, function, ()))
+        });
+        lua.execute::<()>(&executor).unwrap();
+        lua.gc_collect();
+        println!(
+            "issimo memory: {} program: {name}",
+            lua.total_memory() - before
+        );
+    }
+}
+
 #[cfg(feature = "lua")]
 fn lua() {
     use issimo::{Callback, CallbackReturn, Executor, Function, Lua};
 
     static BYTECODE: &[u8] = issimo::include_bytecode!(concat!(env!("OUT_DIR"), "/bench.luac"));
     println!("issimo program: {} bytes", BYTECODE.len());
+    lua_memory(BYTECODE);
     run(
         "issimo",
         || {

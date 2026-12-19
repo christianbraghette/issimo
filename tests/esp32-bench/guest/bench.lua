@@ -35,6 +35,25 @@ function floats(n)
     return inside
 end
 
+function objects(n)
+    local list = {}
+    for i = 1, 300 do
+        list[i] = { x = i, y = 0, vx = i % 7 - 3, vy = i % 5 - 2, active = i % 3 ~= 0 }
+    end
+    for _ = 1, n do
+        for i = 1, #list do
+            local o = list[i]
+            if o.active then
+                o.x = o.x + o.vx
+                o.y = o.y + o.vy
+            end
+        end
+    end
+    local sum = 0
+    for i = 1, #list do sum = (sum ~ list[i].x) + list[i].y end
+    return sum
+end
+
 function sieve(n)
     local size = 5000
     local flags, count = {}, 0
@@ -94,4 +113,17 @@ function host_calls(n)
     local sum = 0
     for i = 1, n do sum = host_add(sum, i) end
     return sum
+end
+
+-- Only to measure the memory
+function keep_objects()
+    kept_objects = {}
+    for i = 1, 100 do
+        kept_objects[i] = { x = i, y = 0, vx = i % 7 - 3, vy = i % 5 - 2, active = i % 3 ~= 0 }
+    end
+end
+
+function keep_array()
+    kept_array = {}
+    for i = 1, 5000 do kept_array[i] = i end
 end

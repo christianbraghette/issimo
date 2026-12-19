@@ -3,6 +3,7 @@ use core::{fmt, mem};
 use issimo_gc::{metrics::MemoryError, Collect, Collection, Finalization, Gc, GcVec, Mutation};
 use thiserror::Error;
 
+use super::packed::{self, Payload, Tag};
 use crate::{
     num::number_to_integer, string::ptr_hash, Callback, Closure, Function, Integer, Number, String,
     Table, Thread, UserData, Value,
@@ -111,27 +112,150 @@ unsafe impl<'gc> Collect for RawTable<'gc> {
     }
 }
 
-#[derive(Copy, Clone, Collect)]
-#[collect(no_drop)]
+/// An entry of the map part. Keys and values are packed, so that this has 16 bytes on a 32-bit system.
+#[derive(Copy, Clone)]
 struct Node<'gc> {
-    /// Nodes with a non-nil value always have a live key.
-    key: Key<'gc>,
-    value: Value<'gc>,
+    key: KeyPayload<'gc>,
+    value: Payload<'gc>,
     /// The index of the next node in this chain plus one, or zero if this is the last one.
     next: u32,
+    key_tag: KeyTag,
+    value_tag: Tag,
+}
+
+#[derive(Copy, Clone)]
+#[repr(C)]
+union KeyPayload<'gc> {
+    live: Payload<'gc>,
+    dead: *const (),
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum KeyTag {
+    Empty,
+    Dead,
+    Live(Tag),
+}
+
+// SAFETY: this traces the key and the value, except for dead keys which are not used as a pointer.
+unsafe impl<'gc> Collect for Node<'gc> {
+    #[inline]
+    fn trace(&self, cc: &Collection) {
+        // SAFETY: the payloads always match the tags.
+        unsafe {
+            if let KeyTag::Live(tag) = self.key_tag {
+                packed::trace(tag, self.key.live, cc);
+            }
+            packed::trace(self.value_tag, self.value, cc);
+        }
+    }
 }
 
 impl<'gc> Node<'gc> {
     const EMPTY: Self = Node {
-        key: Key::Empty,
-        value: Value::Nil,
+        key: KeyPayload { live: Payload::NIL },
+        value: Payload::NIL,
         next: 0,
+        key_tag: KeyTag::Empty,
+        value_tag: Tag::Nil,
     };
+
+    fn new(key: CanonicalKey<'gc>, value: Value<'gc>, next: u32) -> Self {
+        let mut node = Self {
+            next,
+            ..Self::EMPTY
+        };
+        node.set_key(Key::Live(key));
+        node.set_value(value);
+        node
+    }
+
+    /// Nodes with a non-nil value always have a live key.
+    #[inline]
+    fn key(&self) -> Key<'gc> {
+        // SAFETY: the payload always matches the tag.
+        unsafe {
+            match self.key_tag {
+                KeyTag::Empty => Key::Empty,
+                KeyTag::Dead => Key::Dead(self.key.dead),
+                KeyTag::Live(tag) => Key::Live(match packed::unpack(tag, self.key.live) {
+                    Value::Nil => unreachable!(),
+                    Value::Boolean(b) => CanonicalKey::Boolean(b),
+                    Value::Integer(i) => CanonicalKey::Integer(i),
+                    Value::Number(n) => CanonicalKey::Number(n.to_bits()),
+                    Value::String(s) => CanonicalKey::String(s),
+                    Value::Table(t) => CanonicalKey::Table(t),
+                    Value::Function(Function::Closure(c)) => CanonicalKey::Closure(c),
+                    Value::Function(Function::Callback(c)) => CanonicalKey::Callback(c),
+                    Value::Thread(t) => CanonicalKey::Thread(t),
+                    Value::UserData(u) => CanonicalKey::UserData(u),
+                }),
+            }
+        }
+    }
+
+    #[inline]
+    fn set_key(&mut self, key: Key<'gc>) {
+        (self.key_tag, self.key) = match key {
+            Key::Empty => (KeyTag::Empty, KeyPayload { live: Payload::NIL }),
+            Key::Dead(dead) => (KeyTag::Dead, KeyPayload { dead }),
+            Key::Live(key) => {
+                let (tag, live) = packed::pack(key.to_value());
+                (KeyTag::Live(tag), KeyPayload { live })
+            }
+        };
+    }
+
+    /// Compares the key without converting it first.
+    #[inline(always)]
+    fn has_live_key(&self, key: CanonicalKey<'gc>) -> bool {
+        // SAFETY: the payload always matches the tag.
+        unsafe {
+            match key {
+                CanonicalKey::String(s) => {
+                    self.key_tag == KeyTag::Live(Tag::String) && self.key.live.string.fast_eq(s)
+                }
+                CanonicalKey::Integer(i) => {
+                    self.key_tag == KeyTag::Live(Tag::Integer) && self.key.live.integer == i
+                }
+                key => matches!(self.key(), Key::Live(live) if live == key),
+            }
+        }
+    }
+
+    #[cold]
+    fn has_dead_key(&self, key: CanonicalKey<'gc>) -> bool {
+        matches!(self.key(), Key::Dead(id) if key.id() == Some(id))
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.key_tag == KeyTag::Empty
+    }
+
+    #[inline]
+    fn value(&self) -> Value<'gc> {
+        // SAFETY: the payload always matches the tag.
+        unsafe { packed::unpack(self.value_tag, self.value) }
+    }
+
+    #[inline]
+    fn set_value(&mut self, value: Value<'gc>) {
+        (self.value_tag, self.value) = packed::pack(value);
+    }
+
+    #[inline]
+    fn has_value(&self) -> bool {
+        self.value_tag != Tag::Nil
+    }
 
     /// Returns the contents of this node if it is in use.
     fn entry(&self) -> Option<(CanonicalKey<'gc>, Value<'gc>)> {
-        match self.key {
-            Key::Live(key) if !self.value.is_nil() => Some((key, self.value)),
+        if !self.has_value() {
+            return None;
+        }
+        match self.key() {
+            Key::Live(key) => Some((key, self.value())),
             _ => None,
         }
     }
@@ -198,7 +322,7 @@ impl<'gc> RawTable<'gc> {
             if let Some((key, value)) = node.entry() {
                 let is_weak_key = self.weak.keys && key.is_object();
                 if !is_weak_key {
-                    key.trace(cc);
+                    key.to_value().trace(cc);
                     trace_value(&value);
                 }
                 // Otherwise `mark_ephemerons` does this if the key is alive.
@@ -243,8 +367,8 @@ impl<'gc> RawTable<'gc> {
         for node in self.nodes.iter_mut() {
             if let Some((key, value)) = node.entry() {
                 if is_dead_entry(fc, key, value, keys) {
-                    node.value = Value::Nil;
-                    node.key = key.kill();
+                    node.set_value(Value::Nil);
+                    node.set_key(key.kill());
                 }
             }
         }
@@ -297,8 +421,8 @@ impl<'gc> RawTable<'gc> {
             return false;
         };
         match self.find(key) {
-            Some(i) if !self.nodes[i].value.is_nil() => {
-                self.nodes[i].value = value;
+            Some(i) if self.nodes[i].has_value() => {
+                self.nodes[i].set_value(value);
                 true
             }
             _ => false,
@@ -309,7 +433,7 @@ impl<'gc> RawTable<'gc> {
     #[inline]
     fn get_key(&self, key: CanonicalKey<'gc>) -> Value<'gc> {
         match self.find(key) {
-            Some(i) => self.nodes[i].value,
+            Some(i) => self.nodes[i].value(),
             None => Value::Nil,
         }
     }
@@ -359,12 +483,14 @@ impl<'gc> RawTable<'gc> {
             let node = &mut self.nodes[i];
             // If the value is nil then we are removing this entry, otherwise the key may have to be
             // resurrected if it is dead.
-            node.key = if value.is_nil() {
+            node.set_key(if value.is_nil() {
                 key.kill()
             } else {
                 Key::Live(key)
-            };
-            return Ok(mem::replace(&mut node.value, value));
+            });
+            let old = node.value();
+            node.set_value(value);
+            return Ok(old);
         }
 
         if value.is_nil() || self.insert_no_grow(key, value) {
@@ -613,7 +739,8 @@ impl<'gc> RawTable<'gc> {
             if let Some(i) = node.entry().and_then(|(key, _)| key.to_array_index()) {
                 if let Some(v) = self.array.get_mut(i) {
                     // The key is an integer, so it does not have to be killed.
-                    *v = mem::take(&mut node.value);
+                    *v = node.value();
+                    node.set_value(Value::Nil);
                     moved = true;
                 }
             }
@@ -633,7 +760,7 @@ impl<'gc> RawTable<'gc> {
     ) -> Result<(), MemoryError> {
         let free = self.nodes[..self.last_free]
             .iter()
-            .filter(|n| matches!(n.key, Key::Empty))
+            .filter(|n| n.is_empty())
             .count();
         if additional > free {
             let len = self.map_len().saturating_add(additional);
@@ -644,7 +771,7 @@ impl<'gc> RawTable<'gc> {
 
     /// Count the used entries in the map part.
     fn map_len(&self) -> usize {
-        self.nodes.iter().filter(|n| !n.value.is_nil()).count()
+        self.nodes.iter().filter(|n| n.has_value()).count()
     }
 
     /// Change the number of nodes in the map part, which must be enough for all of the entries. This
@@ -687,11 +814,11 @@ impl<'gc> RawTable<'gc> {
         let mut dead = None;
         loop {
             let node = &self.nodes[i];
-            match node.key {
-                Key::Live(live) if live == key => return Some(i),
+            match node.key_tag {
+                KeyTag::Live(_) if node.has_live_key(key) => return Some(i),
                 // A new string can have the same identity as a dead key, while there is also an entry for
                 // another string with the same contents. So this is only the result if there is no live key.
-                Key::Dead(id) if dead.is_none() && key.id() == Some(id) => dead = Some(i),
+                KeyTag::Dead if dead.is_none() && node.has_dead_key(key) => dead = Some(i),
                 _ => {}
             }
             match node.next.checked_sub(1) {
@@ -713,8 +840,8 @@ impl<'gc> RawTable<'gc> {
             // The main position is free. If it has been used before it can still be in the middle of
             // some chain, so `next` must not be changed.
             let node = &mut self.nodes[main];
-            node.key = Key::Live(key);
-            node.value = value;
+            node.set_key(Key::Live(key));
+            node.set_value(value);
             return true;
         };
 
@@ -724,7 +851,7 @@ impl<'gc> RawTable<'gc> {
                 return false;
             };
             self.last_free = i;
-            if matches!(self.nodes[i].key, Key::Empty) {
+            if self.nodes[i].is_empty() {
                 break i;
             }
         };
@@ -732,11 +859,7 @@ impl<'gc> RawTable<'gc> {
         let other_main = self.main_position(other_key);
         if other_main == main {
             // The other node is in its main position, so the new one goes into the free node.
-            self.nodes[free] = Node {
-                key: Key::Live(key),
-                value,
-                next: self.nodes[main].next,
-            };
+            self.nodes[free] = Node::new(key, value, self.nodes[main].next);
             self.nodes[main].next = free as u32 + 1;
         } else {
             // The other node is not in its main position, so move it to the free node to make space
@@ -751,11 +874,7 @@ impl<'gc> RawTable<'gc> {
             }
             self.nodes[previous].next = free as u32 + 1;
             self.nodes[free] = self.nodes[main];
-            self.nodes[main] = Node {
-                key: Key::Live(key),
-                value,
-                next: 0,
-            };
+            self.nodes[main] = Node::new(key, value, 0);
         }
         true
     }
@@ -770,8 +889,7 @@ fn is_dead_entry<'gc>(
     value.is_dead(fc) || (keys && key.to_value().is_dead(fc))
 }
 
-#[derive(Debug, Copy, Clone, Collect)]
-#[collect(no_drop)]
+#[derive(Debug, Copy, Clone)]
 enum CanonicalKey<'gc> {
     Boolean(bool),
     Integer(Integer),
@@ -901,8 +1019,7 @@ impl<'gc> PartialEq for CanonicalKey<'gc> {
 //
 // This is done to make iteration predictable in the presence of any table mutation that does not
 // cause the table to grow.
-#[derive(Debug, Copy, Clone, Collect)]
-#[collect(no_drop)]
+#[derive(Debug, Copy, Clone)]
 enum Key<'gc> {
     /// This node has never been used.
     Empty,
@@ -911,7 +1028,7 @@ enum Key<'gc> {
     /// belong to a new object. This is fine, as a dead key has no value: it can only be matched when
     /// iterating (during which the key is still alive), or when inserting the new object (which can
     /// take over this node, because it is already in the correct chain).
-    Dead(#[collect(require_static)] *const ()),
+    Dead(*const ()),
 }
 
 // If the given key can live in the array part of the table (integral value greater than zero),
@@ -953,7 +1070,7 @@ mod tests {
     fn node_size() {
         if mem::size_of::<usize>() == 4 {
             assert_eq!(mem::size_of::<Value>(), 8);
-            assert_eq!(mem::size_of::<Node>(), 20);
+            assert_eq!(mem::size_of::<Node>(), 16);
         }
     }
 

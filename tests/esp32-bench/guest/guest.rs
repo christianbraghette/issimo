@@ -23,7 +23,7 @@ macro_rules! export {
         }
     )*};
 }
-export!(fib integers floats sieve heapsort strings);
+export!(fib integers floats objects sieve heapsort strings);
 
 #[no_mangle]
 pub extern "C" fn host_calls(n: i32) -> i32 {
