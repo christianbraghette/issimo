@@ -21,7 +21,7 @@ for the VM and for the Rust API. It is not compatible with it.
 This is experimental, and the API is going to change. The language is compatible with PUC-Rio Lua 5.4, and
 most of the standard library is available. [COMPATIBILITY.md](COMPATIBILITY.md) lists what is missing or different.
 
-The test suite runs on a computer. Firmware for the ESP32 builds, but issimo **has not been tested on real
+The test suite runs on a computer, and on an ESP32-S3 that is emulated by QEMU. issimo **has not been tested on real
 hardware yet**.
 
 ## Getting started
@@ -247,6 +247,7 @@ depth.
 | [`crates/issimo-gc`](crates/issimo-gc)               | The garbage collector, a modified copy of gc-arena  |
 | [`crates/issimo-gc-derive`](crates/issimo-gc-derive) | The `Collect` derive macro of `issimo-gc`           |
 | [`crates/issimo-luac`](crates/issimo-luac)           | The command line compiler, and the one for `build.rs` |
+| [`tests/esp32`](tests/esp32)                         | Firmware that runs tests on an ESP32-S3 in QEMU     |
 
 Lua scripts in `crates/issimo/tests/scripts` are part of the tests, and have to run without any error.
 

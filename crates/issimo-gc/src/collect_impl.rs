@@ -42,10 +42,12 @@ static_collect!(isize);
 static_collect!(f32);
 static_collect!(f64);
 static_collect!(String);
-static_collect!(str);
 static_collect!(alloc::ffi::CString);
-static_collect!(core::ffi::CStr);
 static_collect!(core::any::TypeId);
+
+// `needs_trace` can't be called for types that are not `Sized`, and `trace` does nothing by default.
+unsafe impl Collect for str {}
+unsafe impl Collect for core::ffi::CStr {}
 
 /// SAFETY: We know that a `&'static` reference cannot possibly point to `'gc` data, so it is safe
 /// to keep in a rooted objet and we do not have to trace through it.
@@ -88,11 +90,6 @@ unsafe impl<T: ?Sized + Collect> Collect for Box<T> {
 }
 
 unsafe impl<T: Collect> Collect for [T] {
-    #[inline]
-    fn needs_trace() -> bool {
-        T::needs_trace()
-    }
-
     #[inline]
     fn trace(&self, cc: &Collection) {
         for t in self.iter() {
