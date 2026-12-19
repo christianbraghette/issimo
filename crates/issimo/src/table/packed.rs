@@ -43,6 +43,15 @@ impl<'gc> Payload<'gc> {
     pub const NIL: Self = Payload { nil: () };
 }
 
+// SAFETY: this does not trace anything, which is the responsibility of the types that contain it. They have to
+// use `trace` with the matching tag.
+unsafe impl<'gc> Collect for Payload<'gc> {
+    #[inline]
+    fn needs_trace() -> bool {
+        true
+    }
+}
+
 #[inline(always)]
 pub(super) fn pack<'gc>(value: Value<'gc>) -> (Tag, Payload<'gc>) {
     match value {

@@ -3,7 +3,10 @@ use core::{fmt, mem};
 use issimo_gc::{metrics::MemoryError, Collect, Collection, Finalization, Gc, GcVec, Mutation};
 use thiserror::Error;
 
-use super::packed::{self, Payload, Tag};
+use super::{
+    array::ValueArray,
+    packed::{self, Payload, Tag},
+};
 use crate::{
     num::number_to_integer, string::ptr_hash, Callback, Closure, Function, Integer, Number, String,
     Table, Thread, UserData, Value,
@@ -77,7 +80,7 @@ const MIN_SLOW_GROWTH: usize = 32;
 ///
 /// Unlike in PUC-Rio Lua the number of nodes does not have to be a power of two.
 pub struct RawTable<'gc> {
-    array: GcVec<'gc, Value<'gc>>,
+    array: ValueArray<'gc>,
     nodes: GcVec<'gc, Node<'gc>>,
     /// All nodes at or after this index have been used at least once since the last rehash.
     last_free: usize,
@@ -267,7 +270,7 @@ impl<'gc> fmt::Debug for RawTable<'gc> {
             .array
             .iter()
             .enumerate()
-            .map(|(i, v)| (array_index_to_key(i), *v));
+            .map(|(i, v)| (array_index_to_key(i), v));
         let map = self
             .nodes
             .iter()
@@ -287,7 +290,7 @@ impl<'gc> RawTable<'gc> {
     /// Create an empty table, this does not allocate.
     pub fn new() -> Self {
         Self {
-            array: GcVec::new(),
+            array: ValueArray::new(),
             nodes: GcVec::new(),
             last_free: 0,
             weak: WeakMode::default(),
@@ -315,7 +318,7 @@ impl<'gc> RawTable<'gc> {
             }
         };
         for value in self.array.iter() {
-            trace_value(value);
+            trace_value(&value);
         }
         for node in self.nodes.iter() {
             // Other keys are not used anymore, and do not contain any pointer.
@@ -359,9 +362,9 @@ impl<'gc> RawTable<'gc> {
 
     /// Remove all entries with dead objects, as in `has_dead`.
     pub(crate) fn remove_dead(&mut self, fc: &Finalization<'gc>, keys: bool) {
-        for value in self.array.iter_mut() {
-            if value.is_dead(fc) {
-                *value = Value::Nil;
+        for i in 0..self.array.len() {
+            if self.array.get(i).is_some_and(|value| value.is_dead(fc)) {
+                self.array.set(i, Value::Nil);
             }
         }
         for node in self.nodes.iter_mut() {
@@ -380,7 +383,7 @@ impl<'gc> RawTable<'gc> {
         map_capacity: usize,
     ) -> Result<Self, MemoryError> {
         let mut this = Self::new();
-        this.array.try_resize(mc, array_capacity, Value::Nil)?;
+        this.array.grow(mc, array_capacity, false)?;
         this.resize_map(mc, map_capacity, Limit::Enforce)?;
         Ok(this)
     }
@@ -393,7 +396,7 @@ impl<'gc> RawTable<'gc> {
 
         if let Some(index) = to_array_index(key) {
             if let Some(v) = self.array.get(index) {
-                return *v;
+                return v;
             }
         }
 
@@ -406,11 +409,11 @@ impl<'gc> RawTable<'gc> {
     /// Change the value of an entry which already exists. Does nothing if there is none, and returns false.
     #[inline]
     pub(crate) fn replace(&mut self, key: Value<'gc>, value: Value<'gc>) -> bool {
-        if let Some(v) = to_array_index(key).and_then(|i| self.array.get_mut(i)) {
-            if v.is_nil() {
+        if let Some(index) = to_array_index(key).filter(|&i| i < self.array.len()) {
+            if !self.array.is_present(index) {
                 return false;
             }
-            *v = value;
+            self.array.set(index, value);
             return true;
         }
         // The key must be changed when an entry is removed, which is done by `set`.
@@ -472,8 +475,9 @@ impl<'gc> RawTable<'gc> {
         // go there.
         let index_key = to_array_index(key);
         if let Some(index) = index_key {
-            if let Some(v) = self.array.get_mut(index) {
-                return Ok(mem::replace(v, value));
+            if let Some(old) = self.array.get(index) {
+                self.array.set(index, value);
+                return Ok(old);
             }
         }
 
@@ -508,8 +512,8 @@ impl<'gc> RawTable<'gc> {
                 self.resize_array(mc, optimal_size, limit)?;
                 // If the value is non-nil, it should have been replaced in the map part without
                 // needing to grow.
-                debug_assert!(self.array[index_key].is_nil());
-                self.array[index_key] = value;
+                debug_assert!(!self.array.is_present(index_key));
+                self.array.set(index_key, value);
                 return Ok(Value::Nil);
             }
         }
@@ -609,9 +613,9 @@ impl<'gc> RawTable<'gc> {
         let array_len: Integer = self.array.len().try_into().unwrap();
         let is_nil_in_map = |i| self.get_key(CanonicalKey::Integer(i)).is_nil();
 
-        if self.array.last().is_some_and(|v| v.is_nil()) {
+        if array_len > 0 && !self.array.is_present(self.array.len() - 1) {
             // If the array part ends in a Nil, there must be a border inside it
-            binary_search(0, array_len, |i| self.array[i as usize - 1].is_nil())
+            binary_search(0, array_len, |i| !self.array.is_present(i as usize - 1))
         } else if self.nodes.is_empty() || array_len == Integer::MAX {
             // If the array part does not end in a nil but the map part is empty, then the array
             // length is a border.
@@ -654,8 +658,8 @@ impl<'gc> RawTable<'gc> {
         };
 
         let map_start = if let Some(start) = array_start {
-            for (i, &value) in self.array.iter().enumerate().skip(start) {
-                if !value.is_nil() {
+            for i in start..self.array.len() {
+                if let Some(value) = self.array.get(i).filter(|v| !v.is_nil()) {
                     return NextValue::Found {
                         key: array_index_to_key(i),
                         value,
@@ -680,12 +684,10 @@ impl<'gc> RawTable<'gc> {
         }
     }
 
-    /// Return the array part of the table as a slice.
+    /// The length of the array part of the table.
     ///
-    /// All integer keys that *can* fit into the array part of the table will always be stored in
-    /// the array. This means that if you have an integer key `1 <= key <= array.len()`, then you
-    /// can look up the value for this key with `array[key - 1]`. Such keys that are not present in
-    /// the table will have a value in the array of `Value::Nil`.
+    /// All integer keys that *can* fit into the array part of the table will always be stored there. This means
+    /// that every integer key `1 <= key <= array_len()` is in the array, even if its value is `Value::Nil`.
     ///
     /// The length of the array part of the table and the length of the table itself are
     /// independent. There may be integral keys *outside* of the array part of the table, even for
@@ -695,18 +697,32 @@ impl<'gc> RawTable<'gc> {
     /// sequence fits in the array part of the table, you can grow the array part of the table to be
     /// equal to its current length. Remember that non-sequence tables can be pathological, and can
     /// have arbitrarily large borders (numbers returned by `RawTable::length()`).
-    pub fn array(&self) -> &[Value<'gc>] {
-        &self.array
+    pub fn array_len(&self) -> usize {
+        self.array.len()
     }
 
-    /// Return the array part of the table as a mutable slice.
+    /// Insert a value into the array part of the table, and shift all elements from `index` to `end` to the right.
+    /// The one at `end` is removed. Both start at zero, so `index` belongs to the key `index + 1`.
     ///
-    /// All values that *can* be stored in the array part of the table will always be stored
-    /// there, so this comes with no invariants that you must uphold. Writing a value to `i` in the
-    /// table is equivalent to setting the key `i + 1` in the table, and writing `Value::Nil` is
-    /// equivalent to removing the key.
-    pub fn array_mut(&mut self) -> &mut [Value<'gc>] {
-        &mut self.array
+    /// # Panics
+    ///
+    /// Panics if `index > end` or if `end` is not in the array part.
+    pub fn array_insert(&mut self, index: usize, end: usize, value: Value<'gc>) {
+        self.array.rotate_right(index..end + 1);
+        self.array.set(index, value);
+    }
+
+    /// Remove a value from the array part of the table, and shift all elements after it up to `end` to the left.
+    /// The one at `end` is then `Value::Nil`. Both start at zero, so `index` belongs to the key `index + 1`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index > end` or if `end` is not in the array part.
+    pub fn array_remove(&mut self, index: usize, end: usize) -> Value<'gc> {
+        self.array.rotate_left(index..end + 1);
+        let value = self.array.get(end).unwrap_or_default();
+        self.array.set(end, Value::Nil);
+        value
     }
 
     /// Grow the array part of the table to accommodate for at *least* `additional` more elements.
@@ -731,15 +747,15 @@ impl<'gc> RawTable<'gc> {
         limit: Limit,
     ) -> Result<(), MemoryError> {
         debug_assert!(new_len >= self.array.len());
-        resize_vec(mc, &mut self.array, new_len, Value::Nil, limit)?;
+        self.array.grow(mc, new_len, limit == Limit::Ignore)?;
 
         // We need to take any newly valid array keys from the map part.
         let mut moved = false;
         for node in self.nodes.iter_mut() {
             if let Some(i) = node.entry().and_then(|(key, _)| key.to_array_index()) {
-                if let Some(v) = self.array.get_mut(i) {
+                if i < self.array.len() {
                     // The key is an integer, so it does not have to be killed.
-                    *v = node.value();
+                    self.array.set(i, node.value());
                     node.set_value(Value::Nil);
                     moved = true;
                 }
@@ -1125,6 +1141,73 @@ mod tests {
                     lua.gc_collect();
                 }
             }
+        }
+    }
+
+    /// Every type of value, while the array grows, is shifted, and its objects are moved by the collector.
+    #[test]
+    fn array_values() {
+        fn check(index: usize, value: Value) {
+            match (index % 7, value) {
+                (0, Value::Nil) => {}
+                (1, Value::Boolean(b)) => assert_eq!(b, index % 2 == 0),
+                (2, Value::Integer(i)) => assert_eq!(i, index as i32),
+                (3, Value::Number(n)) => assert_eq!(n, index as f32 + 0.5),
+                (4, Value::String(s)) => {
+                    assert_eq!(s.as_bytes(), std::format!("value {index}").as_bytes())
+                }
+                (5, Value::Table(t)) => {
+                    assert_eq!(t.get_raw(1.into()).to_integer(), Some(index as i32))
+                }
+                (6, Value::Function(Function::Callback(_))) => {}
+                (_, value) => panic!("{index}: {value:?}"),
+            }
+        }
+
+        let mut lua = Lua::empty();
+        let table = lua.enter(|ctx| ctx.stash(Table::new(&ctx)));
+        let mut expected = Vec::new();
+        for round in 0..60usize {
+            lua.enter(|ctx| {
+                let mut state = ctx.fetch(&table).into_inner().borrow_mut(&ctx);
+                let table = &mut state.raw_table;
+                if table.array_len() < expected.len() + 10 {
+                    table.grow_array(&ctx, 10).unwrap();
+                }
+                for index in round * 10..round * 10 + 10 {
+                    let value = match index % 7 {
+                        0 => Value::Nil,
+                        1 => Value::Boolean(index % 2 == 0),
+                        2 => Value::Integer(index as i32),
+                        3 => Value::Number(index as f32 + 0.5),
+                        4 => String::from_slice(&ctx, std::format!("value {index}")).into(),
+                        5 => {
+                            let t = Table::new(&ctx);
+                            t.set_raw(&ctx, 1.into(), (index as i32).into()).unwrap();
+                            t.into()
+                        }
+                        _ => Callback::from_fn(&ctx, |_, _, _| Ok(crate::CallbackReturn::Return))
+                            .into(),
+                    };
+                    let position = index * 31 % (expected.len() + 1);
+                    table.array_insert(position, expected.len(), value);
+                    expected.insert(position, index);
+                }
+                for i in 0..3 {
+                    let position = (round * 17 + i) % expected.len();
+                    let value = table.array_remove(position, expected.len() - 1);
+                    check(expected.remove(position), value);
+                }
+            });
+            lua.gc_collect();
+            lua.enter(|ctx| {
+                let table = ctx.fetch(&table);
+                for (i, &index) in expected.iter().enumerate() {
+                    check(index, table.get_raw((i as i32 + 1).into()));
+                }
+                assert!(table.get_raw((expected.len() as i32 + 1).into()).is_nil());
+            });
+            assert_eq!(expected.len(), (round + 1) * 7);
         }
     }
 

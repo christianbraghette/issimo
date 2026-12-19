@@ -1,3 +1,4 @@
+mod array;
 mod packed;
 pub(crate) mod raw;
 mod table;

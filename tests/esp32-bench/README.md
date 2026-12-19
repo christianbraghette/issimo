@@ -13,26 +13,28 @@ Millions of instructions, `opt-level = "s"`, less is better. Both count fuel.
 
 | Benchmark  | issimo | wasmi | issimo / wasmi | Content                                         |
 | ---------- | -----: | ----: | -------------: | ----------------------------------------------- |
-| fib        |   66.4 |  26.0 |            2.6 | Function calls                                  |
-| integers   |   69.0 |  72.5 |           0.95 | Integer arithmetic                              |
+| fib        |   68.1 |  26.0 |            2.6 | Function calls                                  |
+| integers   |   69.4 |  72.5 |           0.96 | Integer arithmetic                              |
 | floats     |   50.6 |  19.5 |            2.6 | Mandelbrot set                                  |
-| sieve      |   37.6 |  36.6 |            1.0 | Table, or array in linear memory                |
-| heapsort   |   20.4 |  13.0 |            1.6 | The same with reads and comparisons             |
-| strings    |    8.3 |  23.9 |            0.3 | Formatting, issimo does this in native code     |
-| host calls |   37.0 |  14.8 |            2.5 | Calls of a Rust function                        |
+| objects    |   12.4 |   5.2 |            2.4 | 300 small tables, or structs                    |
+| sieve      |   40.7 |  36.6 |            1.1 | Table, or array in linear memory                |
+| heapsort   |   21.2 |  13.0 |            1.6 | The same with reads and comparisons             |
+| strings    |    8.6 |  23.9 |            0.4 | Formatting, issimo does this in native code     |
+| host calls |   37.3 |  14.8 |            2.5 | Calls of a Rust function                        |
 
-With `opt-level = 3`, issimo needs 3 to 23% less instructions, and wasmi 3 to 19%.
+With `opt-level = 3`, issimo needs 4 to 24% less instructions, and wasmi 3 to 19%.
 
 |                                   | issimo  | wasmi                                       |
 | --------------------------------- | ------: | ------------------------------------------- |
 | Added to the firmware, `"s"`      | 278KB   | 756KB                                       |
 | Added to the firmware, `3`        | 379KB   | 859KB                                       |
 | Heap after loading                | 19.5KB  | 78.9KB, 65.5KB of it are the linear memory  |
-| Highest heap usage                | 104.4KB | 91.0KB                                      |
+| Highest heap usage                | 110.8KB | 91.0KB                                      |
 | Native stack                      | 2.4KB   | 6.5KB                                       |
 
 A page of linear memory has 64KB, and all arrays of the benchmarks are part of it. Tables in Lua need a lot more memory
-than arrays in Rust.
+than arrays in Rust: 146 bytes for an object with 5 fields, and 5 bytes for each element of an array (and up to half
+of that again as free space).
 
 ## Run
 

@@ -110,8 +110,12 @@ impl<'gc, T> GcVec<'gc, T> {
         }
     }
 
+    /// Returns a pointer to the buffer, which has space for [`GcVec::capacity`] elements.
+    ///
+    /// It is only valid until the end of the current arena mutation, or until the capacity is changed. Elements
+    /// after the length may be uninitialized, but they are moved together with the others by the collector.
     #[inline]
-    fn as_ptr(&self) -> *mut T {
+    pub fn as_ptr(&self) -> *mut T {
         match self.buffer {
             Some(buffer) => buffer.body() as *mut T,
             None => NonNull::dangling().as_ptr(),

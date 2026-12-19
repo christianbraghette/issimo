@@ -1,4 +1,3 @@
-use core::mem;
 use core::pin::Pin;
 
 use issimo_gc::{metrics::MemoryError, Collect, Mutation};
@@ -760,16 +759,10 @@ fn array_remove_shift<'gc>(
             }
         }
 
-        let array = table.array_mut();
-        if length > array.len() {
+        if length > table.array_len() {
             return RawArrayOpResult::Possible;
         }
-
-        let value = mem::replace(&mut array[index], Value::Nil);
-        if length - index > 1 {
-            array[index..length].rotate_left(1);
-        }
-        RawArrayOpResult::Success(value)
+        RawArrayOpResult::Success(table.array_remove(index, length - 1))
     }
 
     let length = table.length() as usize;
@@ -808,7 +801,7 @@ fn array_insert_shift<'gc>(
             index = length;
         }
 
-        let array_len = table.array().len();
+        let array_len = table.array_len();
         if length > array_len {
             return Ok(RawArrayOpResult::Possible);
         }
@@ -820,13 +813,9 @@ fn array_insert_shift<'gc>(
             table.grow_array(mc, 1)?;
         }
 
-        let array = table.array_mut();
-        // We know here that length < array.len(), so we shift each
-        // element to the right by one.
-        // array[length] == nil, which gets rotated back to array[index];
-        // we replace it with the value to insert.
-        array[index..=length].rotate_right(1);
-        array[index] = value;
+        // We know here that length < array_len(), so we shift each
+        // element to the right by one. The removed one is nil.
+        table.array_insert(index, length, value);
         Ok(RawArrayOpResult::Success(()))
     }
 
