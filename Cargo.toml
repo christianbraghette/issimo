@@ -14,7 +14,7 @@ allocator-api2 = { version = "0.2", default-features = false, features = ["alloc
 anyhow = { version = "1.0.98", default-features = false }
 critical-section = "1.2"
 hashbrown = { version = "0.14", default-features = false }
-issimo = { path = "crates/issimo", version = "0.1.0", default-features = false }
+issimo = { path = "crates/issimo", version = "0.1.0" }
 issimo-gc = { path = "crates/issimo-gc", version = "0.1.0" }
 issimo-gc-derive = { path = "crates/issimo-gc-derive", version = "0.1.0" }
 libm = "0.2"

@@ -29,7 +29,8 @@ The first version of issimo. These are all changes since it was forked from picc
 - Precompiled bytecode that is executed directly from flash memory, with `Lua::load_bytecode`,
   `include_bytecode!`, and the `issimo-luac` crate. It is verified when loading it, or only once with
   `Bytecode::verify` and `Lua::load_verified_bytecode`
-- The `compiler` feature, enabled by default. Firmware that only runs bytecode does not need it
+- The `compiler` feature, which is required to load source code and not enabled by default. Firmware that only runs
+  bytecode does not need it
 - `Interrupt`, to pause and resume Lua code from interrupt handlers or other tasks, and
   `Lua::execute_async` to run it as part of any async executor
 - Running out of memory is a Lua error. Add `Lua::set_memory_limit`, `Lua::load`, `CallbackReturn::Retry`,

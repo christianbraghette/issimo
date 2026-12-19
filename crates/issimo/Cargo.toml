@@ -9,8 +9,8 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["compiler"]
-# Everything that is required to load source code. This is not used by firmware that only runs bytecode.
+default = []
+# Everything that is required to load source code. Firmware that only runs bytecode does not need it.
 compiler = ["dep:hashbrown"]
 
 [dependencies]
@@ -26,4 +26,6 @@ thiserror.workspace = true
 portable-atomic-util.workspace = true
 
 [dev-dependencies]
+# Enables the feature for all tests, they would be skipped without it.
+issimo = { path = ".", features = ["compiler"] }
 critical-section = { workspace = true, features = ["std"] }

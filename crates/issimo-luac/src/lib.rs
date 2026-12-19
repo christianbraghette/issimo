@@ -9,7 +9,7 @@
 //! }
 //! ```
 //!
-//! Then load it in the firmware, where `issimo` is used with `default-features = false`:
+//! Then load it in the firmware, where `issimo` does not need the `compiler` feature:
 //!
 //! ```ignore
 //! static MAIN: &[u8] = issimo::include_bytecode!(concat!(env!("OUT_DIR"), "/main.luac"));

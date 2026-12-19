@@ -79,6 +79,7 @@ dependencies = [
  "anyhow",
  "critical-section",
  "hashbrown 0.14.5",
+ "issimo",
  "issimo-gc",
  "libm",
  "portable-atomic-util",

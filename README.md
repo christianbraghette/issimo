@@ -30,7 +30,7 @@ This runs a script that is compiled together with the firmware. In `Cargo.toml`:
 
 ```toml
 [dependencies]
-issimo = { path = "../issimo/crates/issimo", default-features = false }
+issimo = { path = "../issimo/crates/issimo" }
 
 [build-dependencies]
 issimo-luac = { path = "../issimo/crates/issimo-luac" }
@@ -89,8 +89,16 @@ The firmware has to provide:
 | `Lua::load_verified_bytecode`| Bytecode, not checked     | Scripts that have been verified when installing them   |
 | `Lua::load`                  | Source code               | Compiling on the device, needs the `compiler` feature  |
 
-The `compiler` feature is enabled by default. Without it, the ESP32 test firmware was about 90KB smaller
-(around 345KB instead of 435KB).
+Without the `compiler` feature, which is not enabled by default, issimo only runs bytecode. The ESP32 test firmware
+was about 90KB smaller this way (around 345KB instead of 435KB), and the stack does not need any space for the
+compiler. `load` is then also not available in Lua.
+
+To load source code only during development, add a feature to the firmware, and build it with `--features dev`:
+
+```toml
+[features]
+dev = ["issimo/compiler"]
+```
 
 ### Bytecode
 
@@ -253,7 +261,7 @@ Lua scripts in `crates/issimo/tests/scripts` are part of the tests, and have to 
 
 ```sh
 cargo test --workspace
-cargo check -p issimo --no-default-features
+cargo check -p issimo # without the `compiler` feature
 ```
 
 `table.sort` and `table.move` are written in Lua and included as bytecode. After changing them, or the bytecode
