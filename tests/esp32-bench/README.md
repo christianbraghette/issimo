@@ -13,16 +13,17 @@ Millions of instructions, `opt-level = "s"`, less is better. Both count fuel.
 
 | Benchmark  | issimo | wasmi | issimo / wasmi | Content                                         |
 | ---------- | -----: | ----: | -------------: | ----------------------------------------------- |
-| fib        |   68.1 |  26.0 |            2.6 | Function calls                                  |
-| integers   |   69.4 |  72.5 |           0.96 | Integer arithmetic                              |
-| floats     |   50.6 |  19.5 |            2.6 | Mandelbrot set                                  |
-| objects    |   12.4 |   5.2 |            2.4 | 300 small tables, or structs                    |
-| sieve      |   40.7 |  36.6 |            1.1 | Table, or array in linear memory                |
-| heapsort   |   21.2 |  13.0 |            1.6 | The same with reads and comparisons             |
-| strings    |    8.6 |  23.9 |            0.4 | Formatting, issimo does this in native code     |
-| host calls |   37.3 |  14.8 |            2.5 | Calls of a Rust function                        |
+| fib        |   62.1 |  26.0 |            2.4 | Function calls                                  |
+| integers   |   48.4 |  72.5 |            0.7 | Integer arithmetic                              |
+| floats     |   41.7 |  19.5 |            2.1 | Mandelbrot set                                  |
+| objects    |   10.7 |   5.2 |            2.1 | 300 small tables, or structs                    |
+| sieve      |   27.2 |  36.6 |            0.7 | Table, or array in linear memory                |
+| heapsort   |   17.5 |  13.0 |            1.4 | The same with reads and comparisons             |
+| strings    |    8.4 |  23.9 |            0.4 | Formatting, issimo does this in native code     |
+| host calls |   36.8 |  14.8 |            2.5 | Calls of a Rust function                        |
 
-With `opt-level = 3`, issimo needs 4 to 24% less instructions, and wasmi 3 to 19%.
+With `opt-level = 3`, wasmi needs 3 to 19% less instructions. issimo needs 8 to 23% less for calls, objects, and
+strings, but loops with arithmetic or arrays are not faster, or even up to 3% slower.
 
 |                                   | issimo  | wasmi                                       |
 | --------------------------------- | ------: | ------------------------------------------- |

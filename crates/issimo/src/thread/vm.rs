@@ -22,10 +22,10 @@ pub(super) fn run_vm<'gc>(
     mut lua_frame: LuaFrame<'gc, '_>,
     max_instructions: u32,
 ) -> Result<u32, VMError> {
-    let mut instructions_run = 0;
+    let mut remaining = max_instructions;
     // Every iteration runs a part of a single frame. Calling and returning to Lua functions continues here,
     // everything else has to be done by the `Executor`.
-    'frame: while instructions_run < max_instructions && lua_frame.is_lua() {
+    'frame: while remaining > 0 && lua_frame.is_lua() {
         let current_function = lua_frame.closure();
         let current_prototype = current_function.prototype();
         let current_upvalues = current_function.upvalues();
@@ -33,9 +33,35 @@ pub(super) fn run_vm<'gc>(
         let opcodes: &[OpCode] = &current_prototype.opcodes;
         let constants: &[Value] = &current_prototype.constants;
 
+        // The frame only has the current value when it is accessed with `frame!`, or after an error.
+        let mut pc = *registers.pc;
+
+        // All methods of the frame must be called with this, except for `registers`. They can use and change
+        // the program counter, so it is not valid anymore if they call or return from a function.
+        macro_rules! frame {
+            () => {{
+                *registers.pc = pc;
+                &mut lua_frame
+            }};
+        }
+
+        // Use this instead of `?` for everything that is not called with `frame!`. The program counter is
+        // required for the position of the error, and to execute an instruction again.
+        macro_rules! check {
+            ($result:expr) => {
+                match $result {
+                    Ok(value) => value,
+                    Err(err) => {
+                        *registers.pc = pc;
+                        return Err(err.into());
+                    }
+                }
+            };
+        }
+
         macro_rules! next_frame {
             () => {{
-                instructions_run += 1;
+                remaining -= 1;
                 continue 'frame;
             }};
         }
@@ -56,7 +82,7 @@ pub(super) fn run_vm<'gc>(
                 match $result {
                     MetaResult::Value(v) => registers.stack_frame[$dest.0 as usize] = v,
                     MetaResult::Call(call) => {
-                        lua_frame.call_meta_function(
+                        frame!().call_meta_function(
                             ctx,
                             call.function,
                             &call.args,
@@ -90,7 +116,7 @@ pub(super) fn run_vm<'gc>(
                 };
                 match result {
                     Some(value) => registers.stack_frame[$dest.0 as usize] = value,
-                    None => finish!($dest, $slow(ctx, left, right)?),
+                    None => finish!($dest, check!($slow(ctx, left, right))),
                 }
             }};
         }
@@ -102,7 +128,7 @@ pub(super) fn run_vm<'gc>(
                 if let (Value::Integer(a), Value::Integer(b)) = (left, right) {
                     registers.stack_frame[$dest.0 as usize] = Value::Integer(a $op b);
                 } else {
-                    finish!($dest, $slow(ctx, left, right)?);
+                    finish!($dest, check!($slow(ctx, left, right)));
                 }
             }};
         }
@@ -113,10 +139,10 @@ pub(super) fn run_vm<'gc>(
                 let result = match (left, right) {
                     (Value::Integer(a), Value::Integer(b)) => a $op b,
                     (Value::Number(a), Value::Number(b)) => a $op b,
-                    _ => match $slow(ctx, left, right)? {
+                    _ => match check!($slow(ctx, left, right)) {
                         MetaResult::Value(v) => v.to_bool(),
                         MetaResult::Call(call) => {
-                            lua_frame.call_meta_function(
+                            frame!().call_meta_function(
                                 ctx,
                                 call.function,
                                 &call.args,
@@ -127,14 +153,14 @@ pub(super) fn run_vm<'gc>(
                     },
                 };
                 if result == $skip_if {
-                    *registers.pc += 1;
+                    pc += 1;
                 }
             }};
         }
 
         loop {
-            let op = opcodes[*registers.pc];
-            *registers.pc += 1;
+            let op = opcodes[pc];
+            pc += 1;
 
             match op.tag() {
                 tag!(Move) => {
@@ -164,7 +190,7 @@ pub(super) fn run_vm<'gc>(
                     };
                     registers.stack_frame[dest.0 as usize] = Value::Boolean(value);
                     if skip_next {
-                        *registers.pc += 1;
+                        pc += 1;
                     }
                 }
 
@@ -185,10 +211,14 @@ pub(super) fn run_vm<'gc>(
                     else {
                         unreachable!()
                     };
-                    ctx.ensure_headroom()?;
+                    check!(ctx.ensure_headroom());
                     let table = Table::from_parts(
                         &ctx,
-                        RawTable::with_capacity(&ctx, array_size as usize, map_size as usize)?,
+                        check!(RawTable::with_capacity(
+                            &ctx,
+                            array_size as usize,
+                            map_size as usize
+                        )),
                         None,
                     );
                     registers.stack_frame[dest.0 as usize] = Value::Table(table);
@@ -203,7 +233,7 @@ pub(super) fn run_vm<'gc>(
                     if let Some(value) = get_present(table, key) {
                         registers.stack_frame[dest.0 as usize] = value;
                     } else {
-                        finish!(dest, meta_ops::index(ctx, table, key)?);
+                        finish!(dest, check!(meta_ops::index(ctx, table, key)));
                     }
                 }
 
@@ -216,8 +246,8 @@ pub(super) fn run_vm<'gc>(
                     let value = rc!(value);
                     if replace_present(ctx, table, key, value) {
                         // This is the most common case.
-                    } else if let Some(call) = meta_ops::new_index(ctx, table, key, value)? {
-                        lua_frame.call_meta_function(
+                    } else if let Some(call) = check!(meta_ops::new_index(ctx, table, key, value)) {
+                        frame!().call_meta_function(
                             ctx,
                             call.function,
                             &call.args,
@@ -237,7 +267,7 @@ pub(super) fn run_vm<'gc>(
                     if let Some(value) = get_present(table, key) {
                         registers.stack_frame[dest.0 as usize] = value;
                     } else {
-                        finish!(dest, meta_ops::index(ctx, table, key)?);
+                        finish!(dest, check!(meta_ops::index(ctx, table, key)));
                     }
                 }
 
@@ -251,8 +281,8 @@ pub(super) fn run_vm<'gc>(
                     let value = rc!(value);
                     if replace_present(ctx, table, key, value) {
                         // This is the most common case.
-                    } else if let Some(call) = meta_ops::new_index(ctx, table, key, value)? {
-                        lua_frame.call_meta_function(
+                    } else if let Some(call) = check!(meta_ops::new_index(ctx, table, key, value)) {
+                        frame!().call_meta_function(
                             ctx,
                             call.function,
                             &call.args,
@@ -266,7 +296,7 @@ pub(super) fn run_vm<'gc>(
                     let Operation::SetList { base, count } = operation!(SetList, op) else {
                         unreachable!()
                     };
-                    lua_frame.set_table_list(&ctx, base, count)?;
+                    frame!().set_table_list(&ctx, base, count)?;
                     registers = lua_frame.registers();
                 }
 
@@ -279,7 +309,7 @@ pub(super) fn run_vm<'gc>(
                     else {
                         unreachable!()
                     };
-                    lua_frame.call_function(ctx, func, args, returns)?;
+                    frame!().call_function(ctx, func, args, returns)?;
                     next_frame!();
                 }
 
@@ -287,7 +317,7 @@ pub(super) fn run_vm<'gc>(
                     let Operation::TailCall { func, args } = operation!(TailCall, op) else {
                         unreachable!()
                     };
-                    lua_frame.tail_call_function(ctx, func, args)?;
+                    frame!().tail_call_function(ctx, func, args)?;
                     next_frame!();
                 }
 
@@ -295,7 +325,7 @@ pub(super) fn run_vm<'gc>(
                     let Operation::Return { start, count } = operation!(Return, op) else {
                         unreachable!()
                     };
-                    if lua_frame.close_variable(ctx, RegisterIndex(0))? {
+                    if frame!().close_variable(ctx, RegisterIndex(0))? {
                         next_frame!();
                     }
                     lua_frame.return_upper(&ctx, start, count)?;
@@ -306,7 +336,7 @@ pub(super) fn run_vm<'gc>(
                     let Operation::VarArgs { dest, count } = operation!(VarArgs, op) else {
                         unreachable!()
                     };
-                    lua_frame.varargs(dest, count)?;
+                    frame!().varargs(dest, count)?;
                     registers = lua_frame.registers();
                 }
 
@@ -319,20 +349,20 @@ pub(super) fn run_vm<'gc>(
                         unreachable!()
                     };
                     if let Some(r) = close_upvalues.to_u8() {
-                        if lua_frame.close_variable(ctx, RegisterIndex(r))? {
+                        if frame!().close_variable(ctx, RegisterIndex(r))? {
                             next_frame!();
                         }
                         registers = lua_frame.registers();
                         registers.close_upvalues(&ctx, RegisterIndex(r));
                     }
-                    *registers.pc = add_offset(*registers.pc, offset);
+                    pc = add_offset(pc, offset);
                 }
 
                 tag!(MarkClose) => {
                     let Operation::MarkClose { value, name } = operation!(MarkClose, op) else {
                         unreachable!()
                     };
-                    lua_frame.mark_to_close(ctx, value, name)?;
+                    frame!().mark_to_close(ctx, value, name)?;
                     registers = lua_frame.registers();
                 }
 
@@ -342,7 +372,7 @@ pub(super) fn run_vm<'gc>(
                     };
                     let value = registers.stack_frame[value.0 as usize];
                     if value.to_bool() == is_true {
-                        *registers.pc += 1;
+                        pc += 1;
                     }
                 }
 
@@ -357,7 +387,7 @@ pub(super) fn run_vm<'gc>(
                     };
                     let value = registers.stack_frame[value.0 as usize];
                     if value.to_bool() == is_true {
-                        *registers.pc += 1;
+                        pc += 1;
                     } else {
                         registers.stack_frame[dest.0 as usize] = value;
                     }
@@ -369,9 +399,9 @@ pub(super) fn run_vm<'gc>(
                     };
                     let proto = current_prototype.prototypes[proto.0 as usize];
                     if proto.upvalues.contains(&UpValueDescriptor::Environment) {
-                        return Err(VMError::BadEnvUpValue.into());
+                        check!(Err(VMError::BadEnvUpValue));
                     }
-                    ctx.ensure_headroom()?;
+                    check!(ctx.ensure_headroom());
                     let closure = Closure::from_parts(
                         &ctx,
                         proto,
@@ -395,8 +425,10 @@ pub(super) fn run_vm<'gc>(
                         unreachable!()
                     };
                     let base = base.0 as usize;
-                    if !prepare_numeric_for(&mut registers.stack_frame[base..base + 4])? {
-                        *registers.pc = add_offset(*registers.pc, jump);
+                    if !check!(prepare_numeric_for(
+                        &mut registers.stack_frame[base..base + 4]
+                    )) {
+                        pc = add_offset(pc, jump);
                     }
                 }
 
@@ -417,7 +449,7 @@ pub(super) fn run_vm<'gc>(
                                 registers.stack_frame[base + 1] =
                                     Value::Integer(count.wrapping_sub(1));
                                 registers.stack_frame[base + 3] = index;
-                                *registers.pc = add_offset(*registers.pc, jump);
+                                pc = add_offset(pc, jump);
                             }
                         }
                         [Value::Number(index), Value::Number(limit), Value::Number(step), _] => {
@@ -430,16 +462,16 @@ pub(super) fn run_vm<'gc>(
                             if has_next {
                                 registers.stack_frame[base] = Value::Number(index);
                                 registers.stack_frame[base + 3] = Value::Number(index);
-                                *registers.pc = add_offset(*registers.pc, jump);
+                                pc = add_offset(pc, jump);
                             }
                         }
                         // Only possible in bytecode that has not been created by the compiler.
                         [index, limit, step, _] => {
-                            return Err(VMError::BadForLoop(
+                            check!(Err(VMError::BadForLoop(
                                 index.type_name(),
                                 limit.type_name(),
                                 step.type_name(),
-                            ));
+                            )));
                         }
                     }
                 }
@@ -451,12 +483,7 @@ pub(super) fn run_vm<'gc>(
                         unreachable!()
                     };
                     if !iterate_table(ctx, registers.stack_frame, base, var_count) {
-                        lua_frame.call_function_keep(
-                            ctx,
-                            base,
-                            2,
-                            VarCount::constant(var_count),
-                        )?;
+                        frame!().call_function_keep(ctx, base, 2, VarCount::constant(var_count))?;
                         next_frame!();
                     }
                 }
@@ -469,7 +496,7 @@ pub(super) fn run_vm<'gc>(
                     let control = registers.stack_frame[base.0 as usize + 2];
                     if !control.is_nil() {
                         registers.stack_frame[base.0 as usize] = control;
-                        *registers.pc = add_offset(*registers.pc, jump);
+                        pc = add_offset(pc, jump);
                     }
                 }
 
@@ -483,7 +510,7 @@ pub(super) fn run_vm<'gc>(
                     if let Some(value) = get_present(table, key) {
                         registers.stack_frame[base.0 as usize] = value;
                     } else {
-                        finish!(base, meta_ops::index(ctx, table, key)?);
+                        finish!(base, check!(meta_ops::index(ctx, table, key)));
                     }
                 }
 
@@ -498,7 +525,7 @@ pub(super) fn run_vm<'gc>(
                     };
                     let base = source.0 as usize;
                     let values = &registers.stack_frame[base..base + count as usize];
-                    match meta_ops::concat_many(ctx, values)? {
+                    match check!(meta_ops::concat_many(ctx, values)) {
                         ConcatMetaResult::Value(v) => registers.stack_frame[dest.0 as usize] = v,
                         ConcatMetaResult::Call(func) => {
                             // This would be nice to do in-place (without copying params)
@@ -506,7 +533,7 @@ pub(super) fn run_vm<'gc>(
                             // the stack, and likely isn't worth the complexity for the
                             // fallback case.
                             let args = values.to_owned();
-                            lua_frame.call_meta_function(
+                            frame!().call_meta_function(
                                 ctx,
                                 func,
                                 &args,
@@ -542,7 +569,7 @@ pub(super) fn run_vm<'gc>(
                     };
                     finish!(
                         dest,
-                        meta_ops::len(ctx, registers.stack_frame[source.0 as usize])?
+                        check!(meta_ops::len(ctx, registers.stack_frame[source.0 as usize]))
                     );
                 }
 
@@ -595,7 +622,7 @@ pub(super) fn run_vm<'gc>(
                         unreachable!()
                     };
                     let value = registers.stack_frame[source.0 as usize];
-                    finish!(dest, meta_ops::negate(ctx, value)?);
+                    finish!(dest, check!(meta_ops::negate(ctx, value)));
                 }
 
                 tag!(BitNot) => {
@@ -603,7 +630,7 @@ pub(super) fn run_vm<'gc>(
                         unreachable!()
                     };
                     let value = registers.stack_frame[source.0 as usize];
-                    finish!(dest, meta_ops::bitwise_not(ctx, value)?);
+                    finish!(dest, check!(meta_ops::bitwise_not(ctx, value)));
                 }
 
                 tag!(Add) => {
@@ -665,7 +692,7 @@ pub(super) fn run_vm<'gc>(
                         Some(value) => {
                             registers.stack_frame[dest.0 as usize] = Value::Number(value)
                         }
-                        None => finish!(dest, meta_ops::float_divide(ctx, left, right)?),
+                        None => finish!(dest, check!(meta_ops::float_divide(ctx, left, right))),
                     }
                 }
 
@@ -703,7 +730,7 @@ pub(super) fn run_vm<'gc>(
                     };
                     let left = rc!(left);
                     let right = rc!(right);
-                    finish!(dest, meta_ops::exponentiate(ctx, left, right)?);
+                    finish!(dest, check!(meta_ops::exponentiate(ctx, left, right)));
                 }
 
                 tag!(BitAnd) => {
@@ -734,7 +761,7 @@ pub(super) fn run_vm<'gc>(
                     };
                     let left = rc!(left);
                     let right = rc!(right);
-                    finish!(dest, meta_ops::shift_left(ctx, left, right)?);
+                    finish!(dest, check!(meta_ops::shift_left(ctx, left, right)));
                 }
 
                 tag!(ShiftRight) => {
@@ -744,20 +771,21 @@ pub(super) fn run_vm<'gc>(
                     };
                     let left = rc!(left);
                     let right = rc!(right);
-                    finish!(dest, meta_ops::shift_right(ctx, left, right)?);
+                    finish!(dest, check!(meta_ops::shift_right(ctx, left, right)));
                 }
 
                 _ => panic!("invalid opcode"),
             }
 
-            instructions_run += 1;
-            if instructions_run >= max_instructions {
+            remaining -= 1;
+            if remaining == 0 {
+                *registers.pc = pc;
                 break 'frame;
             }
         }
     }
 
-    Ok(instructions_run)
+    Ok(max_instructions - remaining)
 }
 
 /// Get a value from a table if there is one, so that metatables don't matter.
