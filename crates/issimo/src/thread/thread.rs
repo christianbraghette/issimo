@@ -2,6 +2,7 @@ use alloc::format;
 use core::{
     cell::RefMut,
     hash::{Hash, Hasher},
+    mem,
     pin::Pin,
 };
 
@@ -427,6 +428,15 @@ impl<'gc> ThreadState<'gc> {
         allocator_api::try_reserve(&mut self.frames, Self::FRAME_HEADROOM)
     }
 
+    /// Add a frame after calling `reserve_frames`. This creates it in place, without copying it.
+    #[inline(always)]
+    fn push_reserved_frame(&mut self, frame: Frame<'gc>) {
+        let len = self.frames.len();
+        self.frames.spare_capacity_mut()[0].write(frame);
+        // SAFETY: there was space for this frame, and it is initialized now.
+        unsafe { self.frames.set_len(len + 1) };
+    }
+
     pub(super) fn reserve_stack(&mut self, additional: usize) -> Result<(), MemoryError> {
         allocator_api::try_reserve(&mut self.stack, additional)
     }
@@ -773,16 +783,25 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
     const FUEL_PER_CALL: i32 = 4;
     const FUEL_PER_ITEM: i32 = 1;
 
-    #[inline]
-    pub(super) fn is_lua(&self) -> bool {
-        matches!(self.state.frames.last(), Some(Frame::Lua { .. }))
-    }
-
-    // Returns the active closure for this Lua frame
-    pub(super) fn closure(&self) -> Closure<'gc> {
-        match self.state.frames.last() {
-            Some(Frame::Lua { closure, .. }) => *closure,
-            _ => panic!("top frame is not lua frame"),
+    /// Returns the active closure and the registers, or `None` if the top frame is not a Lua frame.
+    #[inline(always)]
+    pub(super) fn enter<'b>(&'b mut self) -> Option<(Closure<'gc>, LuaRegisters<'gc, 'b>)> {
+        match self.state.frames.last_mut() {
+            Some(Frame::Lua {
+                base, pc, closure, ..
+            }) => {
+                let (upper_stack, stack_frame) = self.state.stack[..].split_at_mut(*base);
+                let registers = LuaRegisters {
+                    pc,
+                    stack_frame,
+                    upper_stack,
+                    base: *base,
+                    open_upvalues: &mut self.state.open_upvalues,
+                    thread: self.thread,
+                };
+                Some((*closure, registers))
+            }
+            _ => None,
         }
     }
 
@@ -857,19 +876,9 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
 
     /// returns a view of the Lua frame's registers
     pub(super) fn registers<'b>(&'b mut self) -> LuaRegisters<'gc, 'b> {
-        match self.state.frames.last_mut() {
-            Some(Frame::Lua { base, pc, .. }) => {
-                let (upper_stack, stack_frame) = self.state.stack[..].split_at_mut(*base);
-                LuaRegisters {
-                    pc,
-                    stack_frame,
-                    upper_stack,
-                    base: *base,
-                    open_upvalues: &mut self.state.open_upvalues,
-                    thread: self.thread,
-                }
-            }
-            _ => panic!("top frame is not lua frame"),
+        match self.enter() {
+            Some((_, registers)) => registers,
+            None => panic!("top frame is not lua frame"),
         }
     }
 
@@ -1096,9 +1105,7 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
             .consume(Self::FUEL_PER_CALL + Self::FUEL_PER_ITEM * arg_count as i32);
 
         // Move the arguments to the place of the function
-        state
-            .stack
-            .copy_within(bottom + 1..bottom + 1 + arg_count, bottom);
+        move_down(&mut state.stack, bottom + 1, bottom, arg_count);
         if state.stack.len() >= end {
             state.stack.truncate(end);
             state.stack[bottom + arg_count..].fill(Value::Nil);
@@ -1106,7 +1113,7 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
             state.stack[bottom + arg_count..].fill(Value::Nil);
             state.stack.resize(end, Value::Nil);
         }
-        state.frames.push(Frame::Lua {
+        state.push_reserved_frame(Frame::Lua {
             bottom,
             closure,
             base: bottom,
@@ -1160,10 +1167,11 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
         self.fuel
             .consume(Self::FUEL_PER_CALL + Self::FUEL_PER_ITEM * count as i32);
         state.close_upvalues(mc, bottom);
-        state.frames.pop();
+        // This is a Lua frame, so there is nothing to drop.
+        mem::forget(state.frames.pop());
 
         let copied = count.min(expected);
-        state.stack.copy_within(start..start + copied, bottom);
+        move_down(&mut state.stack, start, bottom, copied);
         let unused = bottom + copied;
         if state.stack.len() >= upper_end {
             state.stack.truncate(upper_end);
@@ -1391,6 +1399,18 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
         self.state.return_to(bottom);
 
         Ok(())
+    }
+}
+
+/// Like `copy_within` with `to < from`, but faster for the few values that are normally passed to a function.
+#[inline(always)]
+fn move_down<'gc>(stack: &mut [Value<'gc>], from: usize, to: usize, count: usize) {
+    if count > 8 {
+        stack.copy_within(from..from + count, to);
+    } else {
+        for i in 0..count {
+            stack[to + i] = stack[from + i];
+        }
     }
 }
 

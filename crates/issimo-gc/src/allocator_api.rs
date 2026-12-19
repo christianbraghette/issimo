@@ -61,6 +61,7 @@ impl<'gc, A> MetricsAlloc<'gc, A> {
 
 /// Reserve space in a `Vec`, returns an error (without changing anything) if there is not enough
 /// memory or if this would exceed the memory limit of the arena.
+#[inline]
 pub fn try_reserve<'gc, T, A: Allocator>(
     vec: &mut vec::Vec<T, MetricsAlloc<'gc, A>>,
     additional: usize,
@@ -68,7 +69,15 @@ pub fn try_reserve<'gc, T, A: Allocator>(
     if additional <= vec.capacity() - vec.len() {
         return Ok(());
     }
+    grow(vec, additional)
+}
 
+#[cold]
+#[inline(never)]
+fn grow<'gc, T, A: Allocator>(
+    vec: &mut vec::Vec<T, MetricsAlloc<'gc, A>>,
+    additional: usize,
+) -> Result<(), MemoryError> {
     let metrics = vec.allocator().metrics.clone();
     let required = vec.len().saturating_add(additional);
     // Only grow geometrically if there is enough memory to do so.

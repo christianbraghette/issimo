@@ -25,11 +25,12 @@ pub(super) fn run_vm<'gc>(
     let mut remaining = max_instructions;
     // Every iteration runs a part of a single frame. Calling and returning to Lua functions continues here,
     // everything else has to be done by the `Executor`.
-    'frame: while remaining > 0 && lua_frame.is_lua() {
-        let current_function = lua_frame.closure();
+    'frame: while remaining > 0 {
+        let Some((current_function, mut registers)) = lua_frame.enter() else {
+            break;
+        };
         let current_prototype = current_function.prototype();
         let current_upvalues = current_function.upvalues();
-        let mut registers = lua_frame.registers();
         let opcodes: &[OpCode] = &current_prototype.opcodes;
         let constants: &[Value] = &current_prototype.constants;
 
