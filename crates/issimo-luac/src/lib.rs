@@ -54,6 +54,17 @@ pub fn compile(name: &str, source: &[u8], strip: bool) -> Result<Vec<u8>, String
 
 /// Check that this is valid bytecode, which may have any alignment.
 pub fn verify(data: &[u8]) -> Result<(), String> {
+    with_bytecode(data, |_| ())
+}
+
+/// Returns everything that a bytecode file needs from the firmware, see [`issimo::bytecode::Import`].
+pub fn imports(data: &[u8]) -> Result<Vec<String>, String> {
+    with_bytecode(data, |bytecode| {
+        bytecode.imports().map(|i| i.to_string()).collect()
+    })
+}
+
+fn with_bytecode<T>(data: &[u8], f: impl FnOnce(Bytecode) -> T) -> Result<T, String> {
     let words: Vec<u32> = data
         .chunks(4)
         .map(|chunk| {
@@ -65,7 +76,7 @@ pub fn verify(data: &[u8]) -> Result<(), String> {
     // SAFETY: any `u32` is also four valid bytes, and there are at least as many of them as in `data`.
     let aligned = unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), data.len()) };
     match Bytecode::verify(aligned) {
-        Ok(_) => Ok(()),
+        Ok(bytecode) => Ok(f(bytecode)),
         Err(err) => Err(err.to_string()),
     }
 }

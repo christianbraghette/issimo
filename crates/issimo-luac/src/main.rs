@@ -5,11 +5,13 @@ Compile a Lua script to bytecode, which can be loaded with `Lua::load_bytecode`.
 
 Usage: issimo-luac [options] <script.lua>
        issimo-luac --check <script.luac>
+       issimo-luac --imports <script.luac>
 
 Options:
   -o <file>    Output file, the default is the name of the script with the extension `.luac`
   -s           Strip line numbers
   --check      Only verify an existing bytecode file
+  --imports    List the modules and globals that an existing bytecode file needs
   -h, --help   Show this message
 ";
 
@@ -28,6 +30,7 @@ fn run() -> Result<(), String> {
     let mut output = None;
     let mut strip = false;
     let mut check = false;
+    let mut imports = false;
 
     let mut args = env::args_os().skip(1);
     while let Some(arg) = args.next() {
@@ -38,6 +41,7 @@ fn run() -> Result<(), String> {
             }
             Some("-s") => strip = true,
             Some("--check") => check = true,
+            Some("--imports") => imports = true,
             Some("-o") => output = Some(PathBuf::from(args.next().ok_or("missing file after -o")?)),
             Some(option) if option.starts_with('-') => {
                 return Err(format!("unknown option {option}\n\n{USAGE}"))
@@ -49,6 +53,14 @@ fn run() -> Result<(), String> {
     let input = input.ok_or_else(|| format!("missing script\n\n{USAGE}"))?;
     let data = fs::read(&input).map_err(|err| format!("{}: {err}", input.display()))?;
 
+    if imports {
+        let imports =
+            issimo_luac::imports(&data).map_err(|err| format!("{}: {err}", input.display()))?;
+        for import in imports {
+            println!("{import}");
+        }
+        return Ok(());
+    }
     if check {
         issimo_luac::verify(&data).map_err(|err| format!("{}: {err}", input.display()))?;
         println!("{}: ok", input.display());

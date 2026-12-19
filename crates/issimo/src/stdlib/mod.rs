@@ -12,6 +12,7 @@ mod search;
 mod string;
 mod table;
 
+pub(crate) use self::require::has_import;
 pub use self::{
     base::load_base, coroutine::load_coroutine, io::load_print, math::load_math,
     require::load_require, string::load_string, table::load_table,

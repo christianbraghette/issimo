@@ -37,6 +37,8 @@ The first version of issimo. These are all changes since it was forked from picc
   and methods that can return a `MemoryError`
 - `Lua::set_max_nesting`. The nesting of source code is limited by the stack space that is required to
   compile it, including long chains of operators, which had no limit before
+- `Bytecode::imports`, `Lua::has_import`, and `issimo-luac --imports`, to check that everything a script needs is
+  available before running it
 - `Lua::load_require`, for modules with a unique name that are provided by the firmware
 - `Lua::load_print`, `Lua::set_gc_pacing`, `Lua::memory_usage`, and `Lua::reserved_memory`
 

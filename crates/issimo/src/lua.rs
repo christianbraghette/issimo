@@ -8,7 +8,7 @@ use issimo_gc::{
 };
 
 use crate::{
-    bytecode::BytecodeError,
+    bytecode::{BytecodeError, Import},
     finalizers::Finalizers,
     meta_ops::MetaMethod,
     stash::{Fetchable, Stashable},
@@ -275,6 +275,16 @@ impl Lua {
         self.enter(|ctx| {
             crate::stdlib::load_require(ctx, find);
         })
+    }
+
+    /// Check if something that a script needs is available, without running any Lua code.
+    ///
+    /// Use this with [`Bytecode::imports`](crate::bytecode::Bytecode::imports) when installing a script, with a
+    /// `Lua` instance that has the same functions as the one which is going to run it. For a module, this calls
+    /// the function given to [`Lua::load_require`]. The module can have other imports, which have to be checked
+    /// separately. Fields of tables with a metatable are always available, as it may create them.
+    pub fn has_import(&mut self, import: Import) -> bool {
+        self.enter(|ctx| crate::stdlib::has_import(ctx, import))
     }
 
     /// Size of all memory used by this Lua context.

@@ -20,8 +20,12 @@
 //!
 //! - The header: magic number, [`VERSION`], total number of words, CRC-32 of all other words, number of
 //!   strings, number of functions, index of the string with the name of the chunk, total length of all
-//!   strings in bytes, and the length of all functions in words.
+//!   strings in bytes, the length of all functions in words, the number of imports, and the length of their
+//!   names in bytes.
 //! - The length of every string, followed by their contents. Only the end of the last one is padded.
+//! - The [imports](Import): the type (in the highest byte) and the length of the name of every one of them,
+//!   followed by the names. Only the end of the last one is padded. The names of a global and its field are
+//!   separated by a dot. These are never copied to RAM.
 //! - The functions. Every function comes after all of the functions that it contains, so the last one is
 //!   the main function. Each one of them has:
 //!   - Ten words: type of function, index of the name, line number, parameters and stack size, the
@@ -35,7 +39,7 @@
 //!   of its name and its register (in the highest byte), and the first and last opcode where it exists.
 
 use alloc::vec::Vec;
-use core::{mem, slice};
+use core::{fmt, mem, slice, str};
 
 use issimo_gc::{metrics::MemoryError, Gc, GcVec};
 use thiserror::Error;
@@ -54,10 +58,10 @@ use crate::{
 compile_error!("bytecode can only be used on little endian systems");
 
 /// The version of the bytecode format, only bytecode with the same version can be loaded.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 const MAGIC: u32 = u32::from_le_bytes(*b"\x1bpLc");
-const HEADER_WORDS: usize = 9;
+const HEADER_WORDS: usize = 11;
 const CRC_WORD: usize = 3;
 const FUNCTION_WORDS: usize = 10;
 
@@ -70,6 +74,9 @@ const CONSTANT_BOOLEAN: u32 = 1;
 const CONSTANT_INTEGER: u32 = 2;
 const CONSTANT_NUMBER: u32 = 3;
 const CONSTANT_STRING: u32 = 4;
+
+const IMPORT_GLOBAL: u32 = 0;
+const IMPORT_MODULE: u32 = 1;
 
 const UPVALUE_ENVIRONMENT: u32 = 0;
 const UPVALUE_PARENT_LOCAL: u32 = 1;
@@ -120,6 +127,7 @@ pub struct Bytecode<'a> {
     chunk_name: usize,
     strings: Strings<'a>,
     string_bytes: u32,
+    imports: Imports<'a>,
     function_count: usize,
     functions: &'a [u32],
     names: &'a [u32],
@@ -148,6 +156,7 @@ impl<'a> Bytecode<'a> {
         if bytecode.chunk_name >= bytecode.strings.lengths.len() {
             return Err(BytecodeError::Malformed("bad string index"));
         }
+        bytecode.imports.verify()?;
         bytecode.verify_functions()?;
         Ok(bytecode)
     }
@@ -176,7 +185,7 @@ impl<'a> Bytecode<'a> {
         if let Some(&version) = words.get(1).filter(|&&version| version != VERSION) {
             return Err(BytecodeError::BadVersion(version));
         }
-        let &[_, _, total, _, string_count, function_count, chunk_name, string_bytes, function_words] =
+        let &[_, _, total, _, string_count, function_count, chunk_name, string_bytes, function_words, import_count, import_bytes] =
             Reader(words).array::<HEADER_WORDS>()?;
         let words = words
             .get(..total as usize)
@@ -186,8 +195,14 @@ impl<'a> Bytecode<'a> {
         let lengths = reader.take(string_count as usize)?;
         let contents = as_bytes(reader.take((string_bytes as usize).div_ceil(4))?);
 
+        let imports = Imports {
+            items: reader.take(import_count as usize)?,
+            names: as_bytes(reader.take((import_bytes as usize).div_ceil(4))?),
+        };
+
         let bytecode = Self {
             chunk_name: chunk_name as usize,
+            imports,
             strings: Strings { lengths, contents },
             string_bytes,
             function_count: function_count as usize,
@@ -206,6 +221,13 @@ impl<'a> Bytecode<'a> {
     /// The name that has been given to the script when it was compiled.
     pub fn chunk_name(&self) -> &'a [u8] {
         self.strings.iter().nth(self.chunk_name).unwrap_or_default()
+    }
+
+    /// Everything that the script needs from its environment, without loading or running it.
+    ///
+    /// See [`Import`], and [`Lua::has_import`](crate::Lua::has_import) to check if it is available.
+    pub fn imports(&self) -> impl Iterator<Item = Import<'a>> {
+        self.imports.iter().flatten()
     }
 
     fn verify_functions(&self) -> Result<(), BytecodeError> {
@@ -235,6 +257,79 @@ impl<'a> Bytecode<'a> {
             Ok(())
         } else {
             Err(BytecodeError::Malformed("unexpected data at the end"))
+        }
+    }
+}
+
+/// Something that a script uses, but does not define itself. The compiler finds this in the source code.
+///
+/// This is information to reject a script before running it, or to show what it uses. It is not a
+/// protection: only what the firmware makes available decides what a script can do. The list does not contain:
+///
+/// - Anything with a name that is only known at runtime, like `require(name)` or `_G[name]`. The script then
+///   imports the global `require` or `_G`.
+/// - Methods of values that are not global, like `s:upper()`.
+/// - Globals and fields that the script assigns itself.
+/// - Optional things, where the script tests if they exist: `if set_led then`, `string.pack or other`, or
+///   `pcall(require, "com.acme.display")`.
+/// - The imports of other modules, they are in the bytecode of these modules.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum Import<'a> {
+    /// `require("com.acme.bme280")`
+    Module(&'a str),
+    /// A global like `print`, or one of its fields like `string.format`
+    Global {
+        name: &'a str,
+        field: Option<&'a str>,
+    },
+}
+
+impl fmt::Display for Import<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Import::Module(name) => write!(f, "module '{name}'"),
+            Import::Global { name, field: None } => write!(f, "global '{name}'"),
+            Import::Global {
+                name,
+                field: Some(field),
+            } => write!(f, "global '{name}.{field}'"),
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+struct Imports<'a> {
+    items: &'a [u32],
+    names: &'a [u8],
+}
+
+impl<'a> Imports<'a> {
+    /// Contains `None` for everything that is not valid.
+    fn iter(&self) -> impl Iterator<Item = Option<Import<'a>>> {
+        let mut rest = self.names;
+        self.items.iter().map(move |&item| {
+            let (name, next) = rest.split_at_checked((item & 0xff_ffff) as usize)?;
+            rest = next;
+            let name = str::from_utf8(name).ok()?;
+            match item >> 24 {
+                IMPORT_MODULE => Some(Import::Module(name)),
+                IMPORT_GLOBAL => Some(match name.split_once('.') {
+                    Some((name, field)) => Import::Global {
+                        name,
+                        field: Some(field),
+                    },
+                    None => Import::Global { name, field: None },
+                }),
+                _ => None,
+            }
+        })
+    }
+
+    fn verify(&self) -> Result<(), BytecodeError> {
+        if self.iter().all(|import| import.is_some()) {
+            Ok(())
+        } else {
+            Err(BytecodeError::Malformed("bad import"))
         }
     }
 }
@@ -901,6 +996,9 @@ mod write {
         let mut writer = Writer::default();
         let chunk_name = writer.string(name.as_bytes());
         writer.function(prototype, strip);
+        let (import_items, mut import_names) = imports::find(prototype);
+        let import_bytes = import_names.len();
+        import_names.resize(import_bytes.next_multiple_of(4), 0);
 
         let string_bytes = writer.contents.len();
         writer.contents.resize(string_bytes.next_multiple_of(4), 0);
@@ -912,6 +1010,10 @@ mod write {
         let mut words = vec![0; HEADER_WORDS];
         words.extend(&writer.lengths);
         words.extend(contents);
+        words.extend(&import_items);
+        words.extend(
+            (import_names.chunks_exact(4)).map(|word| u32::from_le_bytes(word.try_into().unwrap())),
+        );
         if !strip {
             // The position of the names is only known now
             let start = 3 + writer.names.lengths.len() + writer.names.contents.len().div_ceil(4);
@@ -945,6 +1047,8 @@ mod write {
             chunk_name,
             string_bytes as u32,
             writer.functions.len() as u32,
+            import_items.len() as u32,
+            import_bytes as u32,
         ]);
         words[CRC_WORD] = checksum(&words);
         words.iter().flat_map(|word| word.to_le_bytes()).collect()
@@ -1095,6 +1199,9 @@ mod write {
         }
     }
 }
+
+#[cfg(feature = "compiler")]
+mod imports;
 
 #[cfg(feature = "compiler")]
 #[doc(hidden)]

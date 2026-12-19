@@ -190,6 +190,24 @@ A module is a normal script that returns a value, usually a table with functions
 bytecode it is executed from flash memory, and can also be in a partition that is mapped into memory. Use names
 like `com.acme.bme280` to avoid conflicts between modules of different authors.
 
+### Installing scripts
+
+The compiler adds a list of everything that a script needs to its bytecode. This makes it possible to reject a
+script when it is installed, and not after running half of it:
+
+```rust,ignore
+let bytecode = Bytecode::verify(script)?;
+for import in bytecode.imports() {
+    if !lua.has_import(import) {
+        println!("not available: {import}"); // module 'com.acme.bme280', or global 'string.pack'
+    }
+}
+```
+
+`issimo-luac --imports main.luac` shows the same list on a computer. Anything that a script tests before using it is
+optional and not in the list, like `if set_led then` or `pcall(require, "com.acme.display")`. Scripts can also access
+globals in ways that the compiler can't see, so this does not replace a decision about what is made available.
+
 ## Memory
 
   * `Lua::set_memory_limit` sets the maximum amount of memory. Leave at least 8KB available to the allocator

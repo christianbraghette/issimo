@@ -1,12 +1,12 @@
 use alloc::{boxed::Box, rc::Rc, vec::Vec};
 use core::{cell::RefCell, pin::Pin};
 
-use issimo_gc::Collect;
+use issimo_gc::{Collect, Rootable};
 
 use crate::{
-    string_utils::display_utf8_lossy, thread::string_error, BoxSequence, BytecodeError, Callback,
-    CallbackReturn, Closure, Context, Error, Execution, FromValue, Sequence, SequencePoll, Stack,
-    String, Table, TypeError, Value,
+    bytecode::Import, string_utils::display_utf8_lossy, thread::string_error, BoxSequence,
+    BytecodeError, Callback, CallbackReturn, Closure, Context, Error, Execution, FromValue,
+    Sequence, SequencePoll, Stack, String, Table, TypeError, Value,
 };
 
 /// Load the `require` function and `package.loaded`, using the given function to find modules.
@@ -16,6 +16,10 @@ pub fn load_require<'gc>(
     ctx: Context<'gc>,
     find: impl Fn(&str) -> Option<&'static [u8]> + 'static,
 ) {
+    let find: Rc<FindModule> = Rc::new(find);
+    let finder = ctx.singleton::<Rootable![ModuleFinder]>();
+    *finder.0.borrow_mut() = Some(find.clone());
+
     let loaded = Table::new(&ctx);
     loaded.set_field(ctx, "_G", ctx.globals());
     for name in ["coroutine", "math", "string", "table"] {
@@ -53,7 +57,7 @@ pub fn load_require<'gc>(
                 "module '{display_name}' is already being loaded, it may require itself"
             )));
         }
-        let Some(bytecode) = name.to_str().ok().and_then(&find) else {
+        let Some(bytecode) = name.to_str().ok().and_then(|name| find(name)) else {
             return Err(error(format_args!("module '{display_name}' not found")));
         };
         let closure = match Closure::load_bytecode(ctx, bytecode) {
@@ -80,6 +84,45 @@ pub fn load_require<'gc>(
         })
     });
     ctx.set_global("require", require);
+}
+
+type FindModule = dyn Fn(&str) -> Option<&'static [u8]>;
+
+/// Also used to check if a module exists without loading it.
+#[derive(Default, Collect)]
+#[collect(require_static)]
+struct ModuleFinder(RefCell<Option<Rc<FindModule>>>);
+
+/// See [`Lua::has_import`](crate::Lua::has_import).
+pub(crate) fn has_import<'gc>(ctx: Context<'gc>, import: Import) -> bool {
+    let string = |s: &str| Value::String(ctx.intern(s.as_bytes()));
+    let field = |table: Value<'gc>, name| match table {
+        Value::Table(table) => table.get_raw(string(name)),
+        _ => Value::Nil,
+    };
+    match import {
+        Import::Global { name, field: None } => !field(ctx.globals().into(), name).is_nil(),
+        Import::Global {
+            name,
+            field: Some(name_of_field),
+        } => match field(ctx.globals().into(), name) {
+            Value::Nil => false,
+            Value::Table(table) => {
+                !table.get_raw(string(name_of_field)).is_nil() || table.metatable().is_some()
+            }
+            // Only known when using it
+            _ => true,
+        },
+        Import::Module(name) => {
+            let loaded = field(ctx.get_global_value("package"), "loaded");
+            let finder = ctx
+                .singleton::<Rootable![ModuleFinder]>()
+                .0
+                .borrow()
+                .clone();
+            field(loaded, name).to_bool() || finder.is_some_and(|find| find(name).is_some())
+        }
+    }
 }
 
 type LoadingModules = Rc<RefCell<Vec<Box<[u8]>>>>;
