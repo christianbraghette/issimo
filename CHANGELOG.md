@@ -49,6 +49,7 @@ The first version of issimo. These are all changes since it was forked from picc
 
 - The VM is about twice as fast, and simple loops three to four times. `FunctionPrototype::constants` contains
   `Value`s
+- Large arrays in tables grow by half of their size instead of doubling it, so they need less memory
 - The garbage collector needs a lot less memory and has shorter pauses. `InternedStringSet::new` is not public
 - Floats are converted to strings in the same way as in PUC-Rio Lua, like `3.0` and `1e+15`
 - Numeric `for` loops can't overflow, and check their values before the first iteration

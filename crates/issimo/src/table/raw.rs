@@ -64,6 +64,9 @@ pub enum NextValue<'gc> {
     NotFound,
 }
 
+/// Arrays with at least this length do not double their size when they grow.
+const MIN_SLOW_GROWTH: usize = 32;
+
 /// The storage of a [`Table`], which has an array part and a map part.
 ///
 /// The map part uses the same algorithm as PUC-Rio Lua, a chained scatter table with Brent's
@@ -396,6 +399,9 @@ impl<'gc> RawTable<'gc> {
 
     /// Compute the optimal size for the array part after adding a new key, by finding the largest
     /// array size such that at least half of the elements in the array would be in use.
+    ///
+    /// This is a power of two, except for larger arrays: they only grow by half of their size if that is enough
+    /// for all of the elements. The old and the new array are in memory at the same time while growing.
     fn optimal_array_size(&self, new_index: usize) -> usize {
         // First, we find the total count of array candidate elements across the array part, the
         // map part, and the newly inserted key.
@@ -406,9 +412,13 @@ impl<'gc> RawTable<'gc> {
         let mut array_counts = [0usize; USIZE_BITS];
         // Total count of all array-candidate elements
         let mut array_total = 0;
+        // Highest index for every bit
+        let mut last_index = [0usize; USIZE_BITS];
 
         let mut count = |i: usize| {
-            array_counts[highest_bit(i)] += 1;
+            let bit = highest_bit(i);
+            array_counts[bit] += 1;
+            last_index[bit] = last_index[bit].max(i);
             array_total += 1;
         };
 
@@ -426,6 +436,7 @@ impl<'gc> RawTable<'gc> {
 
         let mut optimal_size = 0;
         let mut total = 0;
+        let mut required_size = 0;
         for i in 0..USIZE_BITS {
             if (1usize << i) / 2 >= array_total {
                 break;
@@ -435,8 +446,14 @@ impl<'gc> RawTable<'gc> {
                 total += array_counts[i];
                 if total > (1 << i) / 2 {
                     optimal_size = 1 << i;
+                    required_size = last_index[i] + 1;
                 }
             }
+        }
+
+        let len = self.array.len();
+        if len >= MIN_SLOW_GROWTH {
+            optimal_size = optimal_size.min(required_size.max(len + len / 2));
         }
         optimal_size
     }
@@ -992,6 +1009,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn array_growth() {
+        let mut lua = Lua::empty();
+        lua.enter(|ctx| {
+            let mut table = RawTable::new();
+            let mut resized = 0;
+            for i in 1..=5000 {
+                let old_len = table.array.len();
+                table.set(&ctx, i.into(), i.into()).unwrap();
+                let len = table.array.len();
+                assert!(len >= i as usize && table.nodes.is_empty());
+                if old_len != len {
+                    resized += 1;
+                    assert!(old_len < MIN_SLOW_GROWTH || len <= old_len + old_len / 2);
+                }
+            }
+            assert!(resized <= 25, "{resized}");
+
+            // No element may get lost if they are added in a different order.
+            let mut table = RawTable::new();
+            for i in (1..=5000).rev() {
+                table.set(&ctx, i.into(), i.into()).unwrap();
+            }
+            assert!((1..=5000).all(|i| table.get(i.into()).to_integer() == Some(i)));
+        });
     }
 
     /// Long strings are not interned, so there can be different ones with the same contents.
