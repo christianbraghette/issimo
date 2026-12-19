@@ -55,6 +55,8 @@ The first version of issimo. These are all changes since it was forked from picc
   available
 - Every entry in the map part of a table needs 16 bytes instead of 20, and in the array part 5 instead of 8.
   `RawTable::array` and `array_mut` are replaced by `array_len`, `array_insert`, and `array_remove`
+- `table.sort` is a quicksort as in PUC-Rio Lua. It does not need a copy of the table, and can raise the error
+  `"invalid order function for sorting"`
 - Large arrays in tables grow by half of their size instead of doubling it, so they need less memory
 - The garbage collector needs a lot less memory and has shorter pauses. `InternedStringSet::new` is not public
 - Floats are converted to strings in the same way as in PUC-Rio Lua, like `3.0` and `1e+15`

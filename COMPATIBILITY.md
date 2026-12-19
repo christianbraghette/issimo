@@ -75,7 +75,6 @@ Patterns can be paused like any other code, and there is no limit for their comp
 | Function       | Difference                                                                             |
 | -------------- | -------------------------------------------------------------------------------------- |
 | `table.concat` | Also uses the `__concat` metamethod                                                    |
-| `table.sort`   | Is a merge sort, so it needs additional memory. There is no error for an invalid order function |
 | `table.unpack` | Returns at most 1000000 values                                                         |
 
 ### `math`
