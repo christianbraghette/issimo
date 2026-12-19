@@ -409,12 +409,10 @@ impl<'gc> RawTable<'gc> {
     /// Change the value of an entry which already exists. Does nothing if there is none, and returns false.
     #[inline]
     pub(crate) fn replace(&mut self, key: Value<'gc>, value: Value<'gc>) -> bool {
-        if let Some(index) = to_array_index(key).filter(|&i| i < self.array.len()) {
-            if !self.array.is_present(index) {
-                return false;
-            }
-            self.array.set(index, value);
-            return true;
+        if let Some(replaced) =
+            to_array_index(key).and_then(|i| self.array.replace_present(i, value))
+        {
+            return replaced;
         }
         // The key must be changed when an entry is removed, which is done by `set`.
         if value.is_nil() {

@@ -75,6 +75,25 @@ impl<'gc> ValueArray<'gc> {
         self.tags().get(index).is_some_and(|&tag| tag != Tag::Nil)
     }
 
+    /// Change an element unless it is nil. Returns whether this was possible, or `None` if the index is too large.
+    #[inline]
+    pub fn replace_present(&mut self, index: usize, value: Value<'gc>) -> Option<bool> {
+        if index >= self.len() {
+            return None;
+        }
+        let (tag, payload) = packed::pack(value);
+        // SAFETY: the index is valid, and nothing else can access the buffer.
+        unsafe {
+            let tag_ptr = self.tags_ptr().add(index);
+            let is_present = *tag_ptr != Tag::Nil;
+            if is_present {
+                *tag_ptr = tag;
+                *self.payloads.as_ptr().add(index) = payload;
+            }
+            Some(is_present)
+        }
+    }
+
     /// # Panics
     ///
     /// Panics if there is no element with this index.

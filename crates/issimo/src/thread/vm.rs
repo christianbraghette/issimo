@@ -95,11 +95,24 @@ pub(super) fn run_vm<'gc>(
             }};
         }
 
+        // Bitwise operations, with a fast path for integers.
+        macro_rules! bitwise {
+            ($dest:expr, $left:expr, $right:expr, $slow:path, $op:tt) => {{
+                let (left, right) = (rc!($left), rc!($right));
+                if let (Value::Integer(a), Value::Integer(b)) = (left, right) {
+                    registers.stack_frame[$dest.0 as usize] = Value::Integer(a $op b);
+                } else {
+                    finish!($dest, $slow(ctx, left, right)?);
+                }
+            }};
+        }
+
         macro_rules! compare {
-            ($skip_if:expr, $left:expr, $right:expr, $slow:path, $fast:pat => $result:expr) => {{
+            ($skip_if:expr, $left:expr, $right:expr, $slow:path, $op:tt) => {{
                 let (left, right) = (rc!($left), rc!($right));
                 let result = match (left, right) {
-                    $fast => $result,
+                    (Value::Integer(a), Value::Integer(b)) => a $op b,
+                    (Value::Number(a), Value::Number(b)) => a $op b,
                     _ => match $slow(ctx, left, right)? {
                         MetaResult::Value(v) => v.to_bool(),
                         MetaResult::Call(call) => {
@@ -201,7 +214,9 @@ pub(super) fn run_vm<'gc>(
                     let table = registers.stack_frame[table.0 as usize];
                     let key = rc!(key);
                     let value = rc!(value);
-                    if let Some(call) = meta_ops::new_index(ctx, table, key, value)? {
+                    if replace_present(ctx, table, key, value) {
+                        // This is the most common case.
+                    } else if let Some(call) = meta_ops::new_index(ctx, table, key, value)? {
                         lua_frame.call_meta_function(
                             ctx,
                             call.function,
@@ -234,7 +249,9 @@ pub(super) fn run_vm<'gc>(
                     let table = registers.get_upvalue(&ctx, current_upvalues[table.0 as usize]);
                     let key = rc!(key);
                     let value = rc!(value);
-                    if let Some(call) = meta_ops::new_index(ctx, table, key, value)? {
+                    if replace_present(ctx, table, key, value) {
+                        // This is the most common case.
+                    } else if let Some(call) = meta_ops::new_index(ctx, table, key, value)? {
                         lua_frame.call_meta_function(
                             ctx,
                             call.function,
@@ -538,7 +555,7 @@ pub(super) fn run_vm<'gc>(
                     else {
                         unreachable!()
                     };
-                    compare!(skip_if, left, right, meta_ops::equal, (Value::Integer(a), Value::Integer(b)) => a == b);
+                    compare!(skip_if, left, right, meta_ops::equal, ==);
                 }
 
                 tag!(Less) => {
@@ -550,7 +567,7 @@ pub(super) fn run_vm<'gc>(
                     else {
                         unreachable!()
                     };
-                    compare!(skip_if, left, right, meta_ops::less_than, (Value::Integer(a), Value::Integer(b)) => a < b);
+                    compare!(skip_if, left, right, meta_ops::less_than, <);
                 }
 
                 tag!(LessEq) => {
@@ -562,7 +579,7 @@ pub(super) fn run_vm<'gc>(
                     else {
                         unreachable!()
                     };
-                    compare!(skip_if, left, right, meta_ops::less_equal, (Value::Integer(a), Value::Integer(b)) => a <= b);
+                    compare!(skip_if, left, right, meta_ops::less_equal, <=);
                 }
 
                 tag!(Not) => {
@@ -637,7 +654,19 @@ pub(super) fn run_vm<'gc>(
                     };
                     let left = rc!(left);
                     let right = rc!(right);
-                    finish!(dest, meta_ops::float_divide(ctx, left, right)?);
+                    let result = match (left, right) {
+                        (Value::Number(a), Value::Number(b)) => Some(a / b),
+                        (Value::Integer(a), Value::Integer(b)) => Some(a as Number / b as Number),
+                        (Value::Number(a), Value::Integer(b)) => Some(a / b as Number),
+                        (Value::Integer(a), Value::Number(b)) => Some(a as Number / b),
+                        _ => None,
+                    };
+                    match result {
+                        Some(value) => {
+                            registers.stack_frame[dest.0 as usize] = Value::Number(value)
+                        }
+                        None => finish!(dest, meta_ops::float_divide(ctx, left, right)?),
+                    }
                 }
 
                 tag!(IDiv) => {
@@ -681,27 +710,21 @@ pub(super) fn run_vm<'gc>(
                     let Operation::BitAnd { dest, left, right } = operation!(BitAnd, op) else {
                         unreachable!()
                     };
-                    let left = rc!(left);
-                    let right = rc!(right);
-                    finish!(dest, meta_ops::bitwise_and(ctx, left, right)?);
+                    bitwise!(dest, left, right, meta_ops::bitwise_and, &);
                 }
 
                 tag!(BitOr) => {
                     let Operation::BitOr { dest, left, right } = operation!(BitOr, op) else {
                         unreachable!()
                     };
-                    let left = rc!(left);
-                    let right = rc!(right);
-                    finish!(dest, meta_ops::bitwise_or(ctx, left, right)?);
+                    bitwise!(dest, left, right, meta_ops::bitwise_or, |);
                 }
 
                 tag!(BitXor) => {
                     let Operation::BitXor { dest, left, right } = operation!(BitXor, op) else {
                         unreachable!()
                     };
-                    let left = rc!(left);
-                    let right = rc!(right);
-                    finish!(dest, meta_ops::bitwise_xor(ctx, left, right)?);
+                    bitwise!(dest, left, right, meta_ops::bitwise_xor, ^);
                 }
 
                 tag!(ShiftLeft) => {
@@ -743,6 +766,23 @@ fn get_present<'gc>(table: Value<'gc>, key: Value<'gc>) -> Option<Value<'gc>> {
     match table {
         Value::Table(table) => Some(table.get_raw(key)).filter(|v| !v.is_nil()),
         _ => None,
+    }
+}
+
+/// Change a value in a table if there is already one, so that metatables don't matter.
+#[inline]
+fn replace_present<'gc>(
+    ctx: Context<'gc>,
+    table: Value<'gc>,
+    key: Value<'gc>,
+    value: Value<'gc>,
+) -> bool {
+    match table {
+        Value::Table(table) => {
+            let mut state = table.into_inner().borrow_mut(&ctx);
+            state.raw_table.replace(key, value)
+        }
+        _ => false,
     }
 }
 
