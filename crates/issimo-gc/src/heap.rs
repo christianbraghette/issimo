@@ -30,7 +30,7 @@ use core::{
 };
 
 use crate::{
-    metrics::{MemoryError, Metrics},
+    metrics::{MemoryError, Metrics, KEPT_WORK},
     types::{box_size, CollectVtable, GcBox, GcColor, Handle, WORD},
 };
 
@@ -199,6 +199,7 @@ const START: Position = Position {
     offset: 0,
 };
 
+#[derive(Copy, Clone)]
 struct Sweep {
     /// The next small block to process.
     src: Position,
@@ -229,8 +230,8 @@ impl Dead {
     #[inline]
     pub(crate) unsafe fn drop_value(self, metrics: &Metrics) {
         // If dropping the value panics then we leak the memory, which is always safe.
-        if let Some(vtable) = self.vtable {
-            (vtable.drop_value)(self.body);
+        if let Some(drop_value) = self.vtable.and_then(|v| v.drop_value) {
+            drop_value(self.body);
         }
         if let Some((ptr, layout)) = self.large {
             system_dealloc(metrics, ptr.as_ptr(), layout);
@@ -241,12 +242,51 @@ impl Dead {
 pub(crate) enum SweepStep {
     /// Everything has been swept.
     Done,
-    /// Did some bookkeeping.
-    Continue,
-    /// A live object with the given size has been kept.
-    Kept(usize),
-    /// A dead object with the given size has been removed.
-    Freed(usize, Dead),
+    /// The budget has been used up.
+    Pending,
+    /// The contents of this object have to be dropped before continuing.
+    Drop(Dead),
+}
+
+/// How much work a call to [`Heap::sweep`] is allowed to do, and what it has done.
+pub(crate) struct SweepBudget {
+    /// In bytes, objects which are kept only count in part.
+    remaining: usize,
+    pub(crate) kept_count: usize,
+    pub(crate) kept_bytes: usize,
+    pub(crate) freed_count: usize,
+    pub(crate) freed_bytes: usize,
+}
+
+impl SweepBudget {
+    pub(crate) fn new(bytes: usize) -> Self {
+        Self {
+            remaining: bytes,
+            kept_count: 0,
+            kept_bytes: 0,
+            freed_count: 0,
+            freed_bytes: 0,
+        }
+    }
+
+    #[inline]
+    fn consume(&mut self, bytes: usize) {
+        self.remaining = self.remaining.saturating_sub(bytes);
+    }
+
+    #[inline]
+    fn keep(&mut self, bytes: usize) {
+        self.kept_count += 1;
+        self.kept_bytes += bytes;
+        self.consume(bytes / KEPT_WORK);
+    }
+
+    #[inline]
+    fn free(&mut self, bytes: usize) {
+        self.freed_count += 1;
+        self.freed_bytes += bytes;
+        self.consume(bytes);
+    }
 }
 
 pub(crate) struct Heap {
@@ -644,48 +684,47 @@ impl Heap {
         });
     }
 
-    /// Process a single block.
+    /// Sweep until the budget is used up.
     ///
     /// This removes white objects, resets the color of every other one, and compacts the heap.
     ///
     /// SAFETY: There must be no live references to the contents of any object.
-    pub(crate) unsafe fn sweep_step(&mut self) -> SweepStep {
-        let sweep = self.sweep.as_mut().expect("not sweeping");
-
-        if !sweep.small_done {
-            if sweep.src.chunk < self.chunks.len() {
-                return self.sweep_small();
+    pub(crate) unsafe fn sweep(&mut self, budget: &mut SweepBudget) -> SweepStep {
+        while !self.sweep.as_ref().expect("not sweeping").small_done {
+            if let Some(dead) = self.sweep_small(budget) {
+                return SweepStep::Drop(dead);
             }
-            sweep.small_done = true;
-            if self.chunks.last().is_some_and(|c| c.top == 0) {
-                self.free_chunk(self.chunks.len() - 1);
+            if budget.remaining == 0 {
+                return SweepStep::Pending;
             }
-            return SweepStep::Continue;
         }
 
-        if let Some(large) = sweep.large {
-            sweep.large = (*large.as_ptr()).next;
+        while let Some(large) = self.sweep.as_ref().unwrap().large {
+            if budget.remaining == 0 {
+                return SweepStep::Pending;
+            }
+            self.sweep.as_mut().unwrap().large = (*large.as_ptr()).next;
             let gc_box = GcBox::from_handle(NonNull::new_unchecked((*large.as_ptr()).header));
             let (size, align) = gc_box.body_layout();
-            return if let Some(vtable) = self.release_if_dead(gc_box) {
+            if let Some(vtable) = self.release_if_dead(gc_box) {
                 self.unlink_large(large);
                 let body = body_of_large(large);
                 let (layout, offset) = large_layout(size, align);
-                SweepStep::Freed(
-                    box_size(size),
-                    Dead {
-                        body,
-                        vtable,
-                        large: Some((NonNull::new_unchecked(body.sub(offset)), layout)),
-                    },
-                )
-            } else {
-                SweepStep::Kept(box_size(size))
-            };
+                budget.free(box_size(size));
+                return SweepStep::Drop(Dead {
+                    body,
+                    vtable,
+                    large: Some((NonNull::new_unchecked(body.sub(offset)), layout)),
+                });
+            }
+            budget.keep(box_size(size));
         }
 
-        if let Some(gc_box) = sweep.dropped {
-            sweep.dropped = decode_link(gc_box.body());
+        while let Some(gc_box) = self.sweep.as_ref().unwrap().dropped {
+            if budget.remaining == 0 {
+                return SweepStep::Pending;
+            }
+            self.sweep.as_mut().unwrap().dropped = decode_link(gc_box.body());
             if gc_box.color() == GcColor::WhiteWeak {
                 // A weak pointer to this object has been traced, it may still be used.
                 gc_box.set_color(GcColor::White);
@@ -693,7 +732,7 @@ impl Heap {
             } else {
                 self.free_handle(gc_box);
             }
-            return SweepStep::Continue;
+            budget.consume(mem::size_of::<Handle>());
         }
 
         self.sweep = None;
@@ -708,108 +747,143 @@ impl Heap {
         SweepStep::Done
     }
 
-    unsafe fn sweep_small(&mut self) -> SweepStep {
+    /// Sweep the blocks in a single chunk, until there is one whose contents have to be dropped.
+    ///
+    /// Live blocks are moved to the end of the previous ones. While doing this the chunks can't be walked,
+    /// so this always finishes with `close_gap`.
+    unsafe fn sweep_small(&mut self, budget: &mut SweepBudget) -> Option<Dead> {
         let sweep = self.sweep.as_mut().unwrap();
-        let Position { chunk, offset } = sweep.src;
-
-        if offset == self.chunks[chunk].top {
-            if sweep.dst.chunk == chunk {
-                // Some survivors are in this chunk, cut off the free space at the end.
-                self.chunks[chunk].top = sweep.dst.offset;
-                sweep.src = Position {
-                    chunk: chunk + 1,
-                    offset: 0,
-                };
-            } else {
-                // Everything in this chunk was dead, or has been moved out of it.
-                sweep.src.offset = 0;
-                if sweep.limit.chunk == chunk {
-                    sweep.limit.offset = 0;
-                } else if sweep.limit.chunk > chunk {
-                    sweep.limit.chunk -= 1;
-                }
-                self.free_chunk(chunk);
+        let chunk = sweep.src.chunk;
+        if chunk >= self.chunks.len() {
+            sweep.small_done = true;
+            if self.chunks.last().is_some_and(|c| c.top == 0) {
+                self.free_chunk(self.chunks.len() - 1);
             }
-            return SweepStep::Continue;
+            return None;
         }
 
-        let src = self.chunks[chunk].at(offset);
-        let gc_box = match read_block(src) {
-            Block::Hole { bytes } => {
-                sweep.src.offset += bytes;
-                return SweepStep::Continue;
-            }
-            Block::Used(gc_box) => gc_box,
-        };
-
-        let (size, align) = gc_box.body_layout();
-        let bytes = block_bytes(size);
-        let is_new = sweep.src >= sweep.limit;
-        sweep.src.offset += bytes;
-
-        if !is_new {
-            if let Some(vtable) = self.release_if_dead(gc_box) {
-                write_hole(src, bytes);
-                return SweepStep::Freed(
-                    box_size(size),
-                    Dead {
-                        body: src.add(WORD),
-                        vtable,
-                        large: None,
-                    },
-                );
-            }
-        }
-
-        self.slide(gc_box, src, bytes, align);
-        SweepStep::Kept(box_size(size))
-    }
-
-    /// Move the block at `src` (which must be the one immediately preceding `sweep.src`) down to
-    /// `sweep.dst`.
-    unsafe fn slide(&mut self, gc_box: GcBox, src: *mut u8, bytes: usize, align: usize) {
-        let sweep = self.sweep.as_mut().unwrap();
-
-        if sweep.dst.chunk != sweep.src.chunk {
+        if sweep.dst.chunk != chunk {
             // If the destination chunk has been the last one of the heap in the meantime, there may
             // be new blocks in it.
             sweep.dst.offset = self.chunks[sweep.dst.chunk].top;
         }
+        // Blocks from here are new, and are never dead.
+        let old_end = if chunk < sweep.limit.chunk {
+            usize::MAX
+        } else if chunk == sweep.limit.chunk {
+            sweep.limit.offset
+        } else {
+            0
+        };
+        let top = self.chunks[chunk].top;
+        let base = self.chunks[chunk].at(0);
+        let mut offset = sweep.src.offset;
+        let mut dst = sweep.dst;
+        let mut dst_base = self.chunks[dst.chunk].at(0);
+        let mut dead = None;
 
-        let mut pad = padding(self.chunks[sweep.dst.chunk].at(sweep.dst.offset), align);
-        if sweep.dst.chunk != sweep.src.chunk && sweep.dst.offset + pad + bytes > CHUNK_BYTES {
-            // The destination chunk is full, continue at the start of the one that we are sweeping.
-            sweep.dst = Position {
-                chunk: sweep.src.chunk,
-                offset: 0,
+        while offset < top && budget.remaining > 0 {
+            let src = base.add(offset);
+            let gc_box = match read_block(src) {
+                Block::Hole { bytes } => {
+                    offset += bytes;
+                    continue;
+                }
+                Block::Used(gc_box) => gc_box,
             };
-            pad = padding(self.chunks[sweep.dst.chunk].at(0), align);
+            let (size, align) = gc_box.body_layout();
+            let bytes = block_bytes(size);
+
+            if offset < old_end {
+                if let Some(vtable) = self.release_if_dead(gc_box) {
+                    offset += bytes;
+                    budget.free(box_size(size));
+                    if vtable.is_some_and(|v| v.drop_value.is_some()) {
+                        dead = Some(Dead {
+                            body: src.add(WORD),
+                            vtable,
+                            large: None,
+                        });
+                        break;
+                    }
+                    continue;
+                }
+            }
+            if offset < old_end {
+                budget.keep(box_size(size));
+            }
+            // New objects are not counted at all. They have not survived anything, and if they did then every
+            // cycle would wait longer than the previous one.
+            offset += bytes;
+
+            let mut pad = padding(dst_base.add(dst.offset), align);
+            if dst.chunk != chunk && dst.offset + pad + bytes > CHUNK_BYTES {
+                // The destination chunk is full, continue at the start of the one that we are sweeping.
+                self.chunks[dst.chunk].top = dst.offset;
+                dst = Position { chunk, offset: 0 };
+                dst_base = base;
+                pad = padding(dst_base, align);
+            }
+            // `dst` never overtakes `src`. If they are in the same chunk then `src` is an aligned
+            // position which is not before `dst`, so the first aligned position after `dst` can't be
+            // after `src`. Otherwise, we just checked that the block fits.
+            let to = dst_base.add(dst.offset + pad);
+            if to != src {
+                ptr::copy(src as *const usize, to as *mut usize, bytes / WORD);
+                gc_box.set_body(to.add(WORD));
+            }
+            if pad > 0 {
+                write_hole(dst_base.add(dst.offset), pad);
+            }
+            dst.offset += pad + bytes;
         }
 
-        // `dst` never overtakes `src`. If they are in the same chunk then `src` is an aligned
-        // position which is not before `dst`, so the first aligned position after `dst` can't be
-        // after `src`. Otherwise, we just checked that the block fits.
-        let dst_chunk = &mut self.chunks[sweep.dst.chunk];
-        let pad_at = dst_chunk.at(sweep.dst.offset);
-        let dst = dst_chunk.at(sweep.dst.offset + pad);
-        if dst != src {
-            ptr::copy(src as *const usize, dst as *mut usize, bytes / WORD);
-            gc_box.set_body(dst.add(WORD));
-        }
-        if pad > 0 {
-            write_hole(pad_at, pad);
-        }
-        sweep.dst.offset += pad + bytes;
+        let sweep = self.sweep.as_mut().unwrap();
+        sweep.src.offset = offset;
+        sweep.dst = dst;
+        self.close_gap();
 
-        // Keep both chunks walkable.
-        if sweep.dst.chunk == sweep.src.chunk {
-            let gap = sweep.src.offset - sweep.dst.offset;
+        if offset == top && dead.is_none() {
+            self.finish_chunk(chunk);
+        }
+        dead
+    }
+
+    /// Make the chunks walkable again after moving blocks.
+    unsafe fn close_gap(&mut self) {
+        let Sweep { src, dst, .. } = *self.sweep.as_ref().unwrap();
+        if dst.chunk == src.chunk {
+            let gap = src.offset - dst.offset;
             if gap > 0 {
-                write_hole(dst_chunk.at(sweep.dst.offset), gap);
+                write_hole(self.chunks[dst.chunk].at(dst.offset), gap);
             }
         } else {
-            dst_chunk.top = sweep.dst.offset;
-            write_hole(self.chunks[sweep.src.chunk].at(0), sweep.src.offset);
+            self.chunks[dst.chunk].top = dst.offset;
+            if src.offset > 0 {
+                write_hole(self.chunks[src.chunk].at(0), src.offset);
+            }
+        }
+    }
+
+    /// Continue with the next chunk.
+    fn finish_chunk(&mut self, chunk: usize) {
+        let sweep = self.sweep.as_mut().unwrap();
+        if sweep.dst.chunk == chunk {
+            // Some survivors are in this chunk, cut off the free space at the end.
+            self.chunks[chunk].top = sweep.dst.offset;
+            sweep.src = Position {
+                chunk: chunk + 1,
+                offset: 0,
+            };
+        } else {
+            // Everything in this chunk was dead, or has been moved out of it.
+            sweep.src.offset = 0;
+            if sweep.limit.chunk == chunk {
+                sweep.limit.offset = 0;
+            } else if sweep.limit.chunk > chunk {
+                sweep.limit.chunk -= 1;
+            }
+            self.free_chunk(chunk);
         }
     }
 
@@ -862,7 +936,9 @@ impl Heap {
     pub(crate) unsafe fn drop_all(mut self, mut freed: impl FnMut(usize)) {
         unsafe fn drop_body(gc_box: GcBox) {
             if !gc_box.is_buffer() {
-                (gc_box.vtable().drop_value)(gc_box.body());
+                if let Some(drop_value) = gc_box.vtable().drop_value {
+                    drop_value(gc_box.body());
+                }
             }
         }
 

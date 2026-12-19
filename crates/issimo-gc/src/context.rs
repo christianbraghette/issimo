@@ -13,7 +13,7 @@ use core::{
 use crate::{
     collect::Collect,
     dyn_sized::DynSized,
-    heap::{Heap, Policy, SweepStep},
+    heap::{Heap, Policy, SweepBudget, SweepStep},
     metrics::{MemoryError, Metrics},
     types::{box_size, CollectVtable, GcBox, GcColor, Invariant, WORD},
     Gc,
@@ -232,12 +232,13 @@ pub(crate) enum Until {
     Finished,
 }
 
-/// The maximum size of each gray queue.
+/// The maximum size of the queues, or half of the number of handles if that is larger.
 ///
-/// The number of gray objects can be as large as the number of objects, and allocating a queue for
-/// all of them exactly when the system is low on memory is a bad idea. If there are more gray
-/// objects than this, then we find them by scanning all of the handles.
-const MAX_GRAY_QUEUE: usize = 256;
+/// The number of gray objects can be as large as the number of objects, and allocating a queue for all of
+/// them exactly when the system is low on memory is a bad idea. If there are more gray objects than this, or
+/// not enough memory for a larger queue, then we find them by scanning all of the handles. That is slow,
+/// especially for a large heap in external memory. The queues only exist while marking.
+const MIN_GRAY_QUEUE_LIMIT: usize = 256;
 
 pub(crate) struct Context {
     metrics: Metrics,
@@ -336,13 +337,26 @@ impl Context {
     /// Enqueue an object which has just become gray.
     fn enqueue_gray(&self, queue: &RefCell<Vec<GcBox>>, gc_box: GcBox) {
         let mut queue = queue.borrow_mut();
-        if queue.len() < MAX_GRAY_QUEUE
-            && (queue.len() < queue.capacity() || queue.try_reserve(1).is_ok())
-        {
+        if queue.len() < queue.capacity() || self.grow_gray_queue(&mut queue) {
             queue.push(gc_box);
         } else {
             self.start_gray_scan(self.heap.borrow().handle_capacity());
         }
+    }
+
+    /// Returns false if the queue can't be larger than it is.
+    #[cold]
+    fn grow_gray_queue(&self, queue: &mut Vec<GcBox>) -> bool {
+        let limit = (self.heap.borrow().handle_capacity() / 2).max(MIN_GRAY_QUEUE_LIMIT);
+        let additional = queue
+            .len()
+            .clamp(32, 1024)
+            .min(limit.saturating_sub(queue.len()));
+        additional > 0
+            && self
+                .metrics
+                .has_memory_for(additional * mem::size_of::<GcBox>())
+            && queue.try_reserve_exact(additional).is_ok()
     }
 
     fn start_gray_scan(&self, capacity: usize) {
@@ -390,35 +404,48 @@ impl Context {
         until: Until,
         early_stop: Option<EarlyStop>,
     ) {
-        while until == Until::Finished || self.metrics.allocation_debt() > 0 {
+        loop {
+            let budget = match until {
+                Until::Finished => usize::MAX,
+                // Calculating this takes longer than the work for a single object, so do as much as required
+                // before looking at it again.
+                Until::NoDebt => self.metrics.allocation_debt(),
+            };
+            if budget == 0 {
+                return;
+            }
             match self.phase.get() {
                 Phase::Sleep => {
                     // Immediately enter the mark phase; no need to update metrics here.
                     self.phase.set(Phase::Mark);
                 }
                 Phase::Mark => {
-                    if !self.mark_step(root) {
-                        if early_stop == Some(EarlyStop::BeforeSweep) {
-                            return;
-                        }
-                        // If we have no gray objects left, we enter the sweep phase.
-                        self.phase.set(Phase::Sweep);
-                        self.heap.borrow_mut().start_sweep();
-                        // The queues are not needed until the next cycle.
-                        self.gray.take();
-                        self.gray_again.take();
+                    if self.mark(root, budget) {
+                        continue;
                     }
+                    if early_stop == Some(EarlyStop::BeforeSweep) {
+                        return;
+                    }
+                    // If we have no gray objects left, we enter the sweep phase.
+                    self.phase.set(Phase::Sweep);
+                    self.heap.borrow_mut().start_sweep();
+                    // The queues are not needed until the next cycle.
+                    self.gray.take();
+                    self.gray_again.take();
                 }
                 Phase::Sweep => {
                     if early_stop == Some(EarlyStop::AfterSweep) {
                         return;
                     }
-                    let step = self.heap.borrow_mut().sweep_step();
+                    let mut budget = SweepBudget::new(budget);
+                    let step = self.heap.borrow_mut().sweep(&mut budget);
+                    self.metrics
+                        .mark_gcs_remembered(budget.kept_count, budget.kept_bytes);
+                    self.metrics
+                        .mark_gcs_deallocated(budget.freed_count, budget.freed_bytes);
                     match step {
-                        SweepStep::Continue => {}
-                        SweepStep::Kept(size) => self.metrics.mark_gc_remembered(size),
-                        SweepStep::Freed(size, dead) => {
-                            self.metrics.mark_gc_deallocated(size);
+                        SweepStep::Pending => {}
+                        SweepStep::Drop(dead) => {
                             // SAFETY: the object was white after marking, so it can't have any
                             // strong pointers. The heap is not borrowed, so that a panic inside of
                             // `drop` leaves everything in a valid state.
@@ -433,6 +460,23 @@ impl Context {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// Trace objects until the budget is used up. Returns false if there is nothing left to trace.
+    fn mark<R: Collect + ?Sized>(&self, root: &R, budget: usize) -> bool {
+        let external_share = self.metrics.external_share();
+        let end = self
+            .metrics
+            .trace_credits(external_share)
+            .saturating_add(budget);
+        loop {
+            if !self.mark_step(root) {
+                return false;
+            }
+            if self.metrics.trace_credits(external_share) >= end {
+                return true;
             }
         }
     }

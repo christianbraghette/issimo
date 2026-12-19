@@ -12,6 +12,9 @@ The first version of issimo-gc. These are all changes since the fork from revisi
 * **Breaking** - `Metrics::allocation_debt` is a `usize`, and pacing factors are `f32`.
 * **Breaking** - Remove support for `tracing`.
 * Add `GcVec`, `DynSized`, and `Tail`, for objects with a size only known at runtime.
+* Objects that survive a sweep count as work, so that a single step does not have to sweep all of them. Objects
+  that are created while sweeping don't count as survivors, which could make the heap grow without any limit.
+* The default timing factor is 0.5 instead of 1.5.
 * Add `GcVec::trace_buffer`, for collections with weak references.
 * Add a memory limit, and methods that return a `MemoryError` instead of aborting.
 

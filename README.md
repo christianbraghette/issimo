@@ -169,7 +169,11 @@ has finished or the fuel is used up. `Fuel::with_interrupt` also works here.
     if the global allocator fails.
   * `Lua::memory_usage` is the memory taken from the global allocator, and `Lua::total_memory` only what is in
     use by Lua.
-  * `Lua::set_gc_pacing` trades CPU time for lower memory usage.
+  * The garbage collector does a small amount of work each time that Lua code returns to the `Executor`, so other
+    tasks don't have to wait for a full collection. While running, the memory usage is usually two to three times as
+    large as the data in use, and more if a script replaces most of its data all the time.
+  * `Lua::set_gc_pacing` trades CPU time for memory. The default is a good choice even if there is a lot of memory: in
+    our tests, collecting less often needed up to twice the memory, and was less than 10% faster.
 
 **Callbacks** can still run out of memory if they use methods that can't return an error. For large amounts of
 data use `Context::try_build_string`, `Stack::try_reserve`, and `Table::set`. A callback can return

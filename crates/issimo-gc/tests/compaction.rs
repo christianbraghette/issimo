@@ -395,7 +395,10 @@ fn gray_queue_overflow() {
             .collect();
         Gc::new(mc, RefLock::new(v))
     });
-    for _ in 0..3 {
+    for limit in [None, Some(1), None] {
+        // With this limit there is never enough memory for a queue, so all of them have to be found in some
+        // other way.
+        arena.metrics().set_memory_limit(limit);
         arena.collect_all();
         arena.mutate(|_, root| {
             for (i, v) in root.borrow().iter().enumerate() {
@@ -546,12 +549,16 @@ fn gray_queue_overflow_while_allocating() {
     type Slots<'gc> = Gc<'gc, RefLock<Vec<Slot<'gc>>>>;
     const COUNT: usize = 1000;
 
-    for seed in 1..=4 {
+    for seed in 1..=8 {
         let mut rng = Rng(seed);
         let mut arena = Arena::<Rootable![Slots<'_>]>::new(|mc| {
             let slot = |_| Gc::new(mc, RefLock::new((Gc::new(mc, Static(0)), [0; 60])));
             Gc::new(mc, RefLock::new((0..COUNT).map(slot).collect()))
         });
+        // There is never enough memory for a queue with this limit.
+        arena
+            .metrics()
+            .set_memory_limit((seed % 2 == 0).then_some(1));
         // Collect slowly, so that there are a lot of changes in the middle of it
         arena.metrics().set_pacing(
             Pacing::default()

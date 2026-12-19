@@ -667,12 +667,20 @@ impl<'gc> RawTable<'gc> {
             return None;
         }
         let mut i = self.main_position(key);
+        let mut dead = None;
         loop {
             let node = &self.nodes[i];
-            if node.key.matches(key) {
-                return Some(i);
+            match node.key {
+                Key::Live(live) if live == key => return Some(i),
+                // A new string can have the same identity as a dead key, while there is also an entry for
+                // another string with the same contents. So this is only the result if there is no live key.
+                Key::Dead(id) if dead.is_none() && key.id() == Some(id) => dead = Some(i),
+                _ => {}
             }
-            i = node.next.checked_sub(1)? as usize;
+            match node.next.checked_sub(1) {
+                Some(next) => i = next as usize,
+                None => return dead,
+            }
         }
     }
 
@@ -889,17 +897,6 @@ enum Key<'gc> {
     Dead(#[collect(require_static)] *const ()),
 }
 
-impl<'gc> Key<'gc> {
-    #[inline]
-    fn matches(self, key: CanonicalKey<'gc>) -> bool {
-        match self {
-            Key::Live(live) => live == key,
-            Key::Dead(id) => key.id() == Some(id),
-            Key::Empty => false,
-        }
-    }
-}
-
 // If the given key can live in the array part of the table (integral value greater than zero),
 // returns the associated array index.
 #[inline]
@@ -994,6 +991,43 @@ mod tests {
                     lua.gc_collect();
                 }
             }
+        }
+    }
+
+    /// Long strings are not interned, so there can be different ones with the same contents.
+    #[test]
+    fn dead_key_with_reused_identity() {
+        let mut lua = Lua::empty();
+        let table = lua.enter(|ctx| ctx.stash(Table::new(&ctx)));
+        for round in 0..200 {
+            lua.enter(|ctx| {
+                let table = ctx.fetch(&table);
+                let key = |i: i32| String::from_slice(&ctx, std::format!("key {i}")).into();
+                for i in 0..12 {
+                    table.set_raw(&ctx, key(i), Value::Integer(i)).unwrap();
+                }
+                for i in 0..12 {
+                    if (i + round) % 3 == 0 {
+                        table.set_raw(&ctx, key(i), Value::Nil).unwrap();
+                    }
+                }
+            });
+            lua.gc_collect();
+            lua.enter(|ctx| {
+                let table = ctx.fetch(&table);
+                // All of these reuse the memory of the dead keys.
+                for _ in 0..4 {
+                    for i in 0..12 {
+                        let key = String::from_slice(&ctx, std::format!("key {i}")).into();
+                        let expected = if (i + round) % 3 == 0 { None } else { Some(i) };
+                        assert_eq!(table.get_raw(key).to_integer(), expected);
+                    }
+                }
+                assert_eq!(
+                    table.iter().count(),
+                    (0..12).filter(|i| (i + round) % 3 != 0).count()
+                );
+            });
         }
     }
 

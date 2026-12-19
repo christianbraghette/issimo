@@ -48,6 +48,7 @@ The first version of issimo. These are all changes since it was forked from picc
 
 - The VM is about twice as fast, and simple loops three to four times. `FunctionPrototype::constants` contains
   `Value`s
+- The garbage collector needs a lot less memory and has shorter pauses. `InternedStringSet::new` is not public
 - Floats are converted to strings in the same way as in PUC-Rio Lua, like `3.0` and `1e+15`
 - Numeric `for` loops can't overflow, and check their values before the first iteration
 - Arithmetic on strings that contain integers has an integer as the result, and shifts by a negative number of
@@ -59,6 +60,7 @@ The first version of issimo. These are all changes since it was forked from picc
 
 - Constant variables could be changed by a function inside of another function that uses them
 - Labels that are already defined were not always an error, and `--[=` was always a long comment
+- Keys that are strings with more than 40 bytes were sometimes not found after removing other keys
 - `tonumber` accepted `"inf"` and `"nan"`
 - Panics and an endless loop in the compiler, and locals not being set to nil, when a function uses all
   256 registers

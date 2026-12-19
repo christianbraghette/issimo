@@ -39,13 +39,13 @@ impl Factor {
     }
 }
 
-/// Creates a default `Pacing` with `pause_factor` set to 0.5, `timing_factor` set to 1.5,
+/// Creates a default `Pacing` with `pause_factor` set to 0.5, `timing_factor` set to 0.5,
 /// and `min_sleep` set to 4096 (or 2048 on 32-bit systems).
 impl Default for Pacing {
     #[inline]
     fn default() -> Pacing {
         const PAUSE_FACTOR: f32 = 0.5;
-        const TIMING_FACTOR: f32 = 1.5;
+        const TIMING_FACTOR: f32 = 0.5;
         const MIN_SLEEP: usize = 512 * core::mem::size_of::<usize>();
 
         Pacing {
@@ -109,6 +109,10 @@ impl fmt::Display for MemoryError {
 }
 
 impl core::error::Error for MemoryError {}
+
+/// Objects which are kept while sweeping count as this fraction of the same amount of traced memory. Without
+/// this, a single step could have to look at all of the objects if most of them are alive.
+pub(crate) const KEPT_WORK: usize = 4;
 
 #[derive(Debug, Default)]
 struct MetricsInner {
@@ -209,12 +213,18 @@ impl Metrics {
     /// Check whether an allocation would exceed the memory limit.
     #[inline]
     pub fn check_memory_limit(&self, additional: usize) -> Result<(), MemoryError> {
-        let limit = self.0.memory_limit.get();
-        if limit != 0 && self.memory_usage().saturating_add(additional) > limit {
-            Err(self.out_of_memory())
-        } else {
+        if self.has_memory_for(additional) {
             Ok(())
+        } else {
+            Err(self.out_of_memory())
         }
+    }
+
+    /// Like `check_memory_limit`, for something that is not required.
+    #[inline]
+    pub(crate) fn has_memory_for(&self, additional: usize) -> bool {
+        let limit = self.0.memory_limit.get();
+        limit == 0 || self.memory_usage().saturating_add(additional) <= limit
     }
 
     /// Create a [`MemoryError`], and record that collecting garbage is urgent.
@@ -287,14 +297,15 @@ impl Metrics {
             return debits;
         }
 
-        // Tracing or freeing memory counts as a credit.
+        // Tracing or freeing memory counts as a credit, and also looking at memory that is kept.
         let cycle_credits = self
             .0
             .traced_gc_bytes
             .get()
             .saturating_add(self.0.freed_gc_bytes.get())
             .saturating_add(self.estimate_external(self.0.traced_gcs.get(), total_gcs))
-            .saturating_add(self.0.freed_external_bytes.get());
+            .saturating_add(self.0.freed_external_bytes.get())
+            .saturating_add(self.0.remembered_gc_bytes.get() / KEPT_WORK);
 
         debits.saturating_sub(cycle_credits)
     }
@@ -390,15 +401,36 @@ impl Metrics {
 
     #[inline]
     pub(crate) fn mark_gc_deallocated(&self, bytes: usize) {
-        sub(&self.0.total_gcs, 1);
+        self.mark_gcs_deallocated(1, bytes);
+    }
+
+    #[inline]
+    pub(crate) fn mark_gcs_deallocated(&self, count: usize, bytes: usize) {
+        sub(&self.0.total_gcs, count);
         sub(&self.0.total_gc_bytes, bytes);
         add(&self.0.freed_gc_bytes, bytes);
     }
 
     #[inline]
-    pub(crate) fn mark_gc_remembered(&self, bytes: usize) {
-        add(&self.0.remembered_gcs, 1);
+    pub(crate) fn mark_gcs_remembered(&self, count: usize, bytes: usize) {
+        add(&self.0.remembered_gcs, count);
         add(&self.0.remembered_gc_bytes, bytes);
+    }
+
+    /// The external memory that every object owns on average.
+    pub(crate) fn external_share(&self) -> usize {
+        self.estimate_external(1, self.0.total_gcs.get().max(1))
+    }
+
+    /// The credits for tracing objects in this cycle.
+    #[inline]
+    pub(crate) fn trace_credits(&self, external_share: usize) -> usize {
+        let external = if external_share == 0 {
+            0
+        } else {
+            external_share.saturating_mul(self.0.traced_gcs.get())
+        };
+        self.0.traced_gc_bytes.get().saturating_add(external)
     }
 }
 

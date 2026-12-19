@@ -6,8 +6,8 @@ use core::{
 };
 
 use issimo_gc::{
-    lock::RefLock, metrics::MemoryError, Collect, DynSized, Finalization, Gc, GcVec, GcWeak,
-    Mutation,
+    lock::RefLock, metrics::MemoryError, Collect, Collection, DynSized, Finalization, Gc, GcVec,
+    GcWeak, Mutation,
 };
 
 use crate::{
@@ -272,11 +272,20 @@ fn slots_for(len: usize) -> usize {
 }
 
 /// All of the interned strings, in an open addressing table with linear probing.
-#[derive(Default, Collect)]
-#[collect(no_drop)]
+#[derive(Default)]
 struct DynStrings<'gc> {
     slots: GcVec<'gc, Option<GcWeak<'gc, StringInner>>>,
     len: usize,
+}
+
+// SAFETY: The weak pointers are not traced, so that there is no need to look at all strings again each time
+// that a new one is added. This is only allowed if all dead strings are removed before the next sweep, which
+// `InternedStringSet::finalize` does. Therefore sets can't be created outside of this crate.
+unsafe impl<'gc> Collect for DynStrings<'gc> {
+    #[inline]
+    fn trace(&self, cc: &Collection) {
+        self.slots.trace_buffer(cc);
+    }
 }
 
 impl<'gc> DynStrings<'gc> {
@@ -450,7 +459,8 @@ impl<'gc> InternedStringSet<'gc> {
     /// The maximum length of strings that are interned.
     pub const MAX_LEN: usize = 40;
 
-    pub fn new(mc: &Mutation<'gc>) -> InternedStringSet<'gc> {
+    /// [`InternedStringSet::finalize`] must be called before every sweep.
+    pub(crate) fn new(mc: &Mutation<'gc>) -> InternedStringSet<'gc> {
         InternedStringSet {
             dyn_strings: Gc::new(mc, RefLock::default()),
             static_strings: Gc::new(mc, RefLock::default()),

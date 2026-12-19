@@ -238,8 +238,8 @@ pub(crate) struct CollectVtable {
     pub(crate) align: usize,
     /// If set, the size of the body depends on its contents.
     pub(crate) dyn_size: Option<unsafe fn(*const u8) -> usize>,
-    /// Drops the value stored in the given body.
-    pub(crate) drop_value: unsafe fn(*mut u8),
+    /// Drops the value stored in the given body, or `None` if there is nothing to do.
+    pub(crate) drop_value: Option<unsafe fn(*mut u8)>,
     /// Traces the value stored in the given body.
     pub(crate) trace_value: unsafe fn(*const u8, &crate::Collection),
 }
@@ -259,7 +259,11 @@ impl CollectVtable {
                 size: mem::size_of::<T>(),
                 align: mem::align_of::<T>(),
                 dyn_size: None,
-                drop_value: |body| unsafe { ptr::drop_in_place(body as *mut T) },
+                drop_value: if mem::needs_drop::<T>() {
+                    Some(|body| unsafe { ptr::drop_in_place(body as *mut T) })
+                } else {
+                    None
+                },
                 trace_value: |body, cc| unsafe { (*(body as *const T)).trace(cc) },
             };
         }
@@ -280,7 +284,7 @@ impl CollectVtable {
                 align: mem::align_of::<T>(),
                 dyn_size: Some(|body| unsafe { T::size(body as *const T) }),
                 // `DynSized` types are never dropped.
-                drop_value: |_| {},
+                drop_value: None,
                 trace_value: |body, cc| unsafe { T::trace(body as *const T, cc) },
             };
         }
