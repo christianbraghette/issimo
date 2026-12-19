@@ -28,6 +28,9 @@
 ******************************************************************************/
 ]]
 
+-- The largest integer, like `math.maxinteger`
+local MAX <const> = 0x7fffffff
+
 local src, src_base, end_idx, dst_base, dst = ...
 
 if dst == nil then
@@ -41,12 +44,15 @@ local function check(value, index, expected)
     end
 end
 local function check_integer(value, index)
-    local integer = math.tointeger(value)
-    if integer == nil then
+    local number = tonumber(value)
+    if number == nil then
         check(value, index, "number")
+    end
+    -- This does not use `math.tointeger`, because the firmware may not have loaded `math`.
+    if number % 1 ~= 0 or number < -0x80000000 or number >= 2147483648.0 then
         error("bad argument #" .. index .. " to 'move' (number has no integer representation)", 3)
     end
-    return integer
+    return number | 0
 end
 
 check(src, 1, "table")
@@ -59,13 +65,13 @@ if end_idx < src_base then
     return dst
 end
 
-if src_base <= 0 and end_idx >= math.maxinteger + src_base then
+if src_base <= 0 and end_idx >= MAX + src_base then
     error("bad argument #3 to 'move' (too many elements to move)", 2) -- n would overflow
 end
 
 local n = end_idx - src_base + 1   -- number of elements to move
 
-if dst_base > math.maxinteger - n + 1 then
+if dst_base > MAX - n + 1 then
     error("bad argument #4 to 'move' (destination wrap around)", 2)
 end
 

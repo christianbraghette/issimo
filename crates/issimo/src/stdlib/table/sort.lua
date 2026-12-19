@@ -118,7 +118,7 @@ end
 local arr, cmp = ...
 local len = #arr
 if len > 1 then
-    if len >= math.maxinteger then
+    if len >= 0x7fffffff then
         error("bad argument #1 to 'sort' (array too big)", 2)
     end
     if cmp ~= nil and type(cmp) ~= "function" then
