@@ -45,8 +45,9 @@ in PUC-Rio Lua.
 | `collectgarbage`    | `"stop"`, `"restart"`, and changing the mode have no effect, only the firmware can configure the garbage collector. `"step"` always does a full collection |
 | `load`              | Only available with the `compiler` feature, and only for source code              |
 | `print`             | Only available after the firmware has called `Lua::load_print`                    |
+| `require`           | Only available after the firmware has called `Lua::load_require`, which finds the modules. Returns only the module, and a module that requires itself is an error |
 
-Missing: `dofile`, `loadfile`, `require`, `warn`
+Missing: `dofile`, `loadfile`, `warn`
 
 ### `coroutine`
 
@@ -88,7 +89,9 @@ provided by the firmware.
 
 ### Other libraries
 
-`debug`, `io`, `os`, `package`, and `utf8` do not exist. `io` and `os` depend on an operating system, so a
+`package` only contains `loaded`, and only exists together with `require`.
+
+`debug`, `io`, `os`, and `utf8` do not exist. `io` and `os` depend on an operating system, so a
 firmware should provide its own functions for files, time, and similar things.
 
 ## Not planned

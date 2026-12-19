@@ -7,11 +7,12 @@ mod load;
 mod math;
 mod pack;
 mod pattern;
+mod require;
 mod search;
 mod string;
 mod table;
 
 pub use self::{
     base::load_base, coroutine::load_coroutine, io::load_print, math::load_math,
-    string::load_string, table::load_table,
+    require::load_require, string::load_string, table::load_table,
 };

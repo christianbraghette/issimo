@@ -63,6 +63,7 @@ fn main() -> ! {
         ("corrupted_bytecode", &corrupted_bytecode),
         ("scripts_from_bytecode", &scripts_from_bytecode),
         ("print", &print),
+        ("require_from_flash", &require_from_flash),
         ("memory_limit", &memory_limit),
         ("heap_exhausted", &heap_exhausted),
         ("nesting_stack_usage", &nesting_stack_usage),
@@ -192,6 +193,18 @@ fn scripts_from_bytecode() {
             check_script(script, new_lua(), false);
         }
     }
+}
+
+fn require_from_flash() {
+    let mut lua = new_lua();
+    lua.load_require(|name| {
+        let script = SCRIPTS.iter().find(|s| s.name == name)?;
+        Some(script.bytecode)
+    });
+    let source = "assert(require('type') == true and package.loaded.type == true)
+        assert(not pcall(require, 'missing'))";
+    let closure = lua.load(None, source.as_bytes());
+    run(&mut lua, closure).unwrap();
 }
 
 fn scripts_with_psram() {

@@ -262,6 +262,21 @@ impl Lua {
         })
     }
 
+    /// Load the `require` function and `package.loaded`, so that scripts can use modules by their name.
+    ///
+    /// The provided function returns the bytecode of the module with the given name, or `None` if there is
+    /// no such module, or if scripts must not use it. A name can be any string, but it should be unique, like
+    /// `com.acme.bme280`. The bytecode has the same requirements as for [`Lua::load_bytecode`].
+    ///
+    /// Every module runs only once, with its name as the argument. `require` then always returns the same
+    /// result, until it is removed from `package.loaded`. Modules that are written in Rust can be added to this
+    /// table. Call this after loading the stdlib, which is then also available with `require`.
+    pub fn load_require(&mut self, find: impl Fn(&str) -> Option<&'static [u8]> + 'static) {
+        self.enter(|ctx| {
+            crate::stdlib::load_require(ctx, find);
+        })
+    }
+
     /// Size of all memory used by this Lua context.
     ///
     /// This is equivalent to `self.gc_metrics().total_allocation()`. This counts all `Gc` allocated

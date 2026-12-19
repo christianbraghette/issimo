@@ -168,6 +168,28 @@ LUA_INTERRUPT.resume();
 For full control, call `Executor::step` inside of `Lua::enter` with your own `Fuel`. It returns when the script
 has finished or the fuel is used up. `Fuel::with_interrupt` also works here.
 
+## Modules
+
+Scripts can share code with `require`. Every module has a unique name, and the firmware decides where it is stored
+and who can use it:
+
+```rust,ignore
+static BME280: &[u8] = issimo::include_bytecode!(concat!(env!("OUT_DIR"), "/bme280.luac"));
+
+lua.load_require(|name| match name {
+    "com.acme.bme280" => Some(BME280),
+    _ => None,
+});
+```
+
+```lua
+local bme280 = require("com.acme.bme280")
+```
+
+A module is a normal script that returns a value, usually a table with functions. It runs only once. Like any other
+bytecode it is executed from flash memory, and can also be in a partition that is mapped into memory. Use names
+like `com.acme.bme280` to avoid conflicts between modules of different authors.
+
 ## Memory
 
   * `Lua::set_memory_limit` sets the maximum amount of memory. Leave at least 8KB available to the allocator
@@ -208,7 +230,7 @@ data use `Context::try_build_string`, `Stack::try_reserve`, and `Table::set`. A 
   * Integers are `i32` and floats are `f32`, like PUC-Rio Lua built with `LUA_32BITS`. Floats only represent
     integers exactly up to 2^24.
   * Rust integers that don't fit into an `i32` become a float.
-  * `print` does not exist until `Lua::load_print` has been called.
+  * `print` does not exist until `Lua::load_print` has been called, and `require` until `Lua::load_require`.
   * `math.random` always starts with the same seed. Call `math.randomseed` with a value from a hardware RNG.
 
 See [COMPATIBILITY.md](COMPATIBILITY.md) for the rest.
