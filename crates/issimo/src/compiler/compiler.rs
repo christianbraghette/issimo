@@ -534,8 +534,7 @@ impl<S: StringInterner> Compiler<S> {
             next_label = self.unique_jump_label();
 
             let if_expr = self.expression(if_expr)?;
-            self.expr_test(if_expr, true)?;
-            self.jump(next_label.clone())?;
+            self.expr_jump(if_expr, false, &next_label)?;
 
             self.enter_block();
             self.block_statements(block)?;
@@ -726,22 +725,22 @@ impl<S: StringInterner> Compiler<S> {
         while_statement: &WhileStatement<S::String>,
     ) -> Result<(), CompileErrorKind> {
         let start_label = self.unique_jump_label();
-        let end_label = self.unique_jump_label();
+        let condition_label = self.unique_jump_label();
+        let line_number = self.current_function.current_line_number;
 
-        self.jump_target(start_label.clone())?;
-        let condition = self.expression(&while_statement.condition)?;
-        self.expr_test(condition, true)?;
-        self.jump(end_label.clone())?;
-
+        // The condition is after the body, so that there is only a single jump in every iteration.
         self.enter_block();
+        self.jump(condition_label.clone())?;
+        self.jump_target(start_label.clone())?;
+        self.block(&while_statement.block)?;
 
-        self.block_statements(&while_statement.block)?;
-        self.jump(start_label)?;
+        self.jump_target(condition_label)?;
+        self.current_function.set_line_number(line_number);
+        let condition = self.expression(&while_statement.condition)?;
+        self.expr_jump(condition, true, &start_label)?;
 
         self.jump_target(JumpLabel::Break)?;
         self.exit_block()?;
-
-        self.jump_target(end_label)?;
         Ok(())
     }
 
@@ -772,8 +771,7 @@ impl<S: StringInterner> Compiler<S> {
         self.current_function
             .set_line_number(repeat_statement.body.closed_on);
         let condition = self.expression(&repeat_statement.until)?;
-        self.expr_test(condition, true)?;
-        self.jump(start_label)?;
+        self.expr_jump(condition, false, &start_label)?;
 
         self.exit_block()?;
         self.jump_target(JumpLabel::Break)?;
@@ -2469,6 +2467,48 @@ impl<S: StringInterner> Compiler<S> {
         })
     }
 
+    // Evaluates the given expression and jumps to the target if its boolean value is equal to `jump_if`.
+    //
+    // Operators like `and` and `not` only change the target of the jumps, their result is never stored.
+    #[inline(never)]
+    fn expr_jump(
+        &mut self,
+        expr: ExprDescriptor<S::String>,
+        jump_if: bool,
+        target: &JumpLabel<S::String>,
+    ) -> Result<(), CompileErrorKind> {
+        match expr {
+            ExprDescriptor::Constant(value) => {
+                if value.to_bool() == jump_if {
+                    self.jump(target.clone())?;
+                }
+                Ok(())
+            }
+            ExprDescriptor::Group(expr) => self.expr_jump(*expr, jump_if, target),
+            ExprDescriptor::UnaryOperator {
+                op: UnaryOperator::Not,
+                expr,
+            } => self.expr_jump(*expr, !jump_if, target),
+            ExprDescriptor::ShortCircuitBinOp { left, op, right } => {
+                // The value of the left side for which the right side is not evaluated.
+                let decides = op == ShortCircuitBinOp::Or;
+                if decides == jump_if {
+                    self.expr_jump(*left, jump_if, target)?;
+                    self.expr_jump(*right, jump_if, target)
+                } else {
+                    let skip = self.unique_jump_label();
+                    self.expr_jump(*left, decides, &skip)?;
+                    self.expr_jump(*right, jump_if, target)?;
+                    self.jump_target(skip)
+                }
+            }
+            expr => {
+                self.expr_test(expr, !jump_if)?;
+                self.jump(target.clone())
+            }
+        }
+    }
+
     // Evaluates the given expression and tests it, skipping the following instruction if the
     // boolean result is equal to `skip_if`
     fn expr_test(
@@ -2516,30 +2556,11 @@ impl<S: StringInterner> Compiler<S> {
         }
 
         match expr {
-            ExprDescriptor::Constant(cons) => {
-                if cons.to_bool() == skip_if {
-                    self.current_function.operations.push(Operation::Jump {
-                        offset: 1,
-                        close_upvalues: Opt254::none(),
-                    });
-                }
-            }
             ExprDescriptor::Comparison { left, op, right } => {
-                gen_comparison(self, *left, op, *right, skip_if)?
+                gen_comparison(self, *left, op, *right, skip_if)
             }
-            ExprDescriptor::UnaryOperator {
-                op: UnaryOperator::Not,
-                expr,
-            } => match *expr {
-                ExprDescriptor::Comparison { left, op, right } => {
-                    gen_comparison(self, *left, op, *right, !skip_if)?
-                }
-                expr => gen_test(self, expr, !skip_if)?,
-            },
-            expr => gen_test(self, expr, skip_if)?,
+            expr => gen_test(self, expr, skip_if),
         }
-
-        Ok(())
     }
 }
 
@@ -2621,6 +2642,8 @@ impl<S: Clone + AsRef<[u8]>> CompilerFunction<S> {
             });
         }
 
+        shorten_jumps(&mut self.operations);
+
         let mut operation_lines = self.operation_lines;
         operation_lines.dedup_by(|(next_opi, next_ln), (curr_opi, curr_ln)| {
             if *curr_opi == *next_opi {
@@ -2682,6 +2705,36 @@ impl<S: Clone + AsRef<[u8]>> CompilerFunction<S> {
         self.current_line_number = line_number;
         self.operation_lines
             .push((self.operations.len(), self.current_line_number));
+    }
+}
+
+/// Jumps to another jump go directly to its target, for example at the end of nested `if` statements.
+fn shorten_jumps(operations: &mut [Operation]) {
+    // There may be an endless loop of jumps.
+    const MAX_JUMPS: usize = 8;
+
+    let jump_target = |index: usize, offset: i16| (index + 1).checked_add_signed(offset.into());
+    for index in 0..operations.len() {
+        let Operation::Jump { offset, .. } = operations[index] else {
+            continue;
+        };
+        let mut target = jump_target(index, offset);
+        for _ in 0..MAX_JUMPS {
+            let Some(next) = target else { break };
+            match operations.get(next) {
+                Some(&Operation::Jump {
+                    offset,
+                    close_upvalues,
+                }) if close_upvalues.is_none() => target = jump_target(next, offset),
+                _ => break,
+            }
+        }
+        // It is still correct if the new target is too far away.
+        if let Some(new_offset) = target.and_then(|target| jump_offset(index, target)) {
+            if let Operation::Jump { offset, .. } = &mut operations[index] {
+                *offset = new_offset;
+            }
+        }
     }
 }
 
