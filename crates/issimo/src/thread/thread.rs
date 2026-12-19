@@ -21,8 +21,9 @@ use crate::{
     meta_ops,
     table::TableError,
     types::{ConstantIndex16, RegisterIndex, VarCount},
-    BoxSequence, Callback, Closure, Context, Error, Execution, FromMultiValue, Fuel, Function,
-    IntoMultiValue, IntoValue, Sequence, SequencePoll, Stack, Value,
+    BoxSequence, Callback, CallbackReturn, Closure, Context, Error, Execution, Executor,
+    FromMultiValue, Fuel, Function, IntoMultiValue, IntoValue, Sequence, SequencePoll, Stack,
+    Value,
 };
 
 use super::{debug::string_error, VMError};
@@ -461,6 +462,26 @@ impl<'gc> ThreadState<'gc> {
         self.reserve_stack(extra_args + stack_size)
     }
 
+    /// Make sure that there is enough memory to call Rust code, which can't always return an error.
+    ///
+    /// `probed_usage` is the memory usage when there has been enough memory for it, or zero.
+    #[inline]
+    pub(super) fn reserve_callback(
+        &mut self,
+        ctx: Context<'gc>,
+        probed_usage: &mut usize,
+    ) -> Result<(), MemoryError> {
+        self.reserve_frames()?;
+        ctx.ensure_headroom()?;
+        // This has to call the global allocator, so only do it when necessary.
+        let usage = ctx.metrics().memory_usage();
+        if usage > *probed_usage {
+            ctx.probe_memory(Executor::MEMORY_HEADROOM)?;
+            *probed_usage = usage;
+        }
+        Ok(())
+    }
+
     /// Like `push_call`, but if there is not enough memory it pushes an error instead.
     pub(super) fn push_call_or_error(
         &mut self,
@@ -773,10 +794,32 @@ impl<'gc> ThreadState<'gc> {
     }
 }
 
+/// What a callback has returned, for everything that has to be done by the `Executor`.
+pub(super) struct CallbackResult<'gc> {
+    pub(super) bottom: usize,
+    pub(super) callback: Callback<'gc>,
+    pub(super) result: Result<CallbackReturn<'gc>, Error<'gc>>,
+}
+
 pub(super) struct LuaFrame<'gc, 'a> {
     pub(super) thread: Thread<'gc>,
     pub(super) state: &'a mut ThreadState<'gc>,
     pub(super) fuel: &'a mut Fuel,
+    pub(super) executor: Executor<'gc>,
+    pub(super) threads: &'a [Thread<'gc>],
+    /// See `ThreadState::reserve_callback`.
+    pub(super) probed_usage: &'a mut usize,
+    /// Set when the VM has to stop because of a callback.
+    pub(super) called: &'a mut Option<CallbackResult<'gc>>,
+}
+
+/// What the VM has to do after calling a function.
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub(super) enum AfterCall {
+    /// Continue with the top frame.
+    Continue,
+    /// Return to the `Executor`.
+    Stop,
 }
 
 impl<'gc, 'a> LuaFrame<'gc, 'a> {
@@ -1002,19 +1045,28 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
 
     /// Call the function at the given register with the given arguments. On return, results will be
     /// placed starting at the function register.
+    ///
+    /// Callbacks are called immediately, if there is enough memory.
     pub(super) fn call_function(
         &mut self,
         ctx: Context<'gc>,
         func: RegisterIndex,
         args: VarCount,
         returns: VarCount,
-    ) -> Result<(), VMError> {
+    ) -> Result<AfterCall, VMError> {
         if self.call_closure(ctx, func, args, returns)? {
-            return Ok(());
+            return Ok(AfterCall::Continue);
         }
 
         // Nothing can be modified before this, as this instruction may be executed again.
-        let call = meta_ops::call(ctx, self.state.stack[self.state.register_index(func)])?;
+        let function = self.state.stack[self.state.register_index(func)];
+        if let Value::Function(Function::Callback(callback)) = function {
+            if self.state.reserve_callback(ctx, self.probed_usage).is_ok() {
+                return self.call_callback(ctx, callback, func, args, returns);
+            }
+            // Otherwise the `Executor` tries this again after collecting garbage.
+        }
+        let call = meta_ops::call(ctx, function)?;
         self.state.reserve_call(&ctx, call, 0)?;
 
         let Some(Frame::Lua {
@@ -1053,7 +1105,94 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
 
         self.state.push_call(function_index, call);
 
-        Ok(())
+        Ok(AfterCall::Continue)
+    }
+
+    /// Call a callback without a new frame, after `reserve_callback`.
+    ///
+    /// If it returns normally then this does the same as `ThreadState::return_to`. Everything else is left
+    /// to the `Executor`, for which it makes no difference that there was no frame.
+    fn call_callback(
+        &mut self,
+        ctx: Context<'gc>,
+        callback: Callback<'gc>,
+        func: RegisterIndex,
+        args: VarCount,
+        returns: VarCount,
+    ) -> Result<AfterCall, VMError> {
+        let state = &mut *self.state;
+        let Some(Frame::Lua {
+            expected_return,
+            is_variable,
+            base,
+            stack_size,
+            ..
+        }) = state.frames.last_mut()
+        else {
+            panic!("top frame is not lua frame");
+        };
+        if *is_variable != args.is_variable() {
+            return Err(VMError::ExpectedVariableStack(args.is_variable()));
+        }
+        *expected_return = Some(LuaReturn::Normal(returns));
+
+        let bottom = *base + func.0 as usize;
+        let stack_end = *base + *stack_size;
+        let arg_count = match args.to_constant() {
+            Some(count) => count as usize,
+            None => state.stack.len() - bottom - 1,
+        };
+
+        // The same amount as for a callback that is called by the `Executor`, which needs two steps.
+        self.fuel.consume(
+            Self::FUEL_PER_CALL + Executor::FUEL_PER_CALLBACK + 2 * Executor::FUEL_PER_STEP,
+        );
+        self.fuel
+            .consume(count_fuel(Self::FUEL_PER_ITEM, arg_count));
+
+        // Move the arguments to the place of the function
+        move_down(&mut state.stack, bottom + 1, bottom, arg_count);
+        state.stack.truncate(bottom + arg_count);
+
+        let result = callback.call(
+            ctx,
+            Execution {
+                executor: self.executor,
+                fuel: self.fuel,
+                threads: self.threads,
+                upper_frames: &state.frames,
+            },
+            Stack::new(&mut state.stack, bottom),
+        );
+        if !matches!(result, Ok(CallbackReturn::Return)) {
+            *self.called = Some(CallbackResult {
+                bottom,
+                callback,
+                result,
+            });
+            return Ok(AfterCall::Stop);
+        }
+
+        if let Some(Frame::Lua {
+            expected_return,
+            is_variable,
+            ..
+        }) = state.frames.last_mut()
+        {
+            *expected_return = None;
+            *is_variable = returns.is_variable();
+        }
+        if let Some(count) = returns.to_constant() {
+            state.stack.truncate(bottom + count as usize);
+            state.stack.resize(stack_end, Value::Nil);
+        }
+        ctx.progress();
+        // The callback can also request to stop.
+        Ok(if self.fuel.should_continue() {
+            AfterCall::Continue
+        } else {
+            AfterCall::Stop
+        })
     }
 
     /// The most common case of `call_function`: a Lua function that is called with a constant number of

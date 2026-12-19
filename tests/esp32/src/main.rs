@@ -283,7 +283,9 @@ fn nesting_stack_usage() {
         ["return a", "", "", "+a"],
     ];
     let mut lua = new_lua();
+    let load = lua.load(None, b"assert(load(source))").unwrap();
     let mut max = 0;
+    let mut max_in_lua = 0;
     for [start, prefix, center, suffix] in NESTED {
         let mut source = |depth: usize| {
             let source: String = format!(
@@ -293,6 +295,13 @@ fn nesting_stack_usage() {
             );
             let (result, used) = stack::measure(|| lua.load(None, source.as_bytes()).is_ok());
             max = max.max(used);
+            // Also when this is called by another script, which is running at the same time.
+            lua.enter(|ctx| {
+                ctx.set_global("source", ctx.intern(source.as_bytes()));
+            });
+            let (loaded, used) = stack::measure(|| run(&mut lua, Ok(load.clone())));
+            assert_eq!(loaded.is_ok(), result);
+            max_in_lua = max_in_lua.max(used);
             result
         };
         assert!(source(5), "{prefix}{suffix}");
@@ -301,8 +310,8 @@ fn nesting_stack_usage() {
         let depth = (5..100).rev().find(|depth| source(*depth)).unwrap();
         assert!(depth >= 10, "{prefix}{suffix}: {depth}");
     }
-    println!("  at most {max} bytes of stack");
-    assert!(max <= DOCUMENTED);
+    println!("  at most {max} bytes of stack, {max_in_lua} with `load` in Lua");
+    assert!(max.max(max_in_lua) <= DOCUMENTED);
 }
 
 static TIMER: critical_section::Mutex<RefCell<Option<PeriodicTimer<'static, Blocking>>>> =

@@ -17,7 +17,7 @@ use crate::{
 
 use super::{
     debug::{add_position, callback_error, line_number, vm_error},
-    thread::{Frame, LuaFrame, ThreadState},
+    thread::{CallbackResult, Frame, LuaFrame, ThreadState},
     vm::run_vm,
 };
 
@@ -92,12 +92,12 @@ impl<'gc> Executor<'gc> {
     // time. Registers that are not used anymore can still refer to an object at some of them.
     const VM_GRANULARITY: u32 = 61;
 
-    const FUEL_PER_CALLBACK: i32 = 8;
+    pub(super) const FUEL_PER_CALLBACK: i32 = 8;
     const FUEL_PER_SEQ_STEP: i32 = 4;
-    const FUEL_PER_STEP: i32 = 4;
+    pub(super) const FUEL_PER_STEP: i32 = 4;
 
     /// Memory that must be available for callbacks, as not everything can return an error.
-    const MEMORY_HEADROOM: usize = 128 * core::mem::size_of::<usize>();
+    pub(super) const MEMORY_HEADROOM: usize = 128 * core::mem::size_of::<usize>();
 
     /// Creates a new `Executor` with a stopped main thread.
     pub fn new(ctx: Context<'gc>) -> Self {
@@ -331,18 +331,7 @@ impl<'gc> Executor<'gc> {
                     // All of the instructions that can allocate check for errors by themselves.
                     Some(Frame::Lua { .. }) => Ok(()),
                     // Rust code can't always return an error.
-                    _ => top_state
-                        .reserve_frames()
-                        .and_then(|_| ctx.ensure_headroom())
-                        .and_then(|_| {
-                            // This has to call the global allocator, so only do it when necessary.
-                            let usage = ctx.metrics().memory_usage();
-                            if usage > probed_usage {
-                                ctx.probe_memory(Self::MEMORY_HEADROOM)?;
-                                probed_usage = usage;
-                            }
-                            Ok(())
-                        }),
+                    _ => top_state.reserve_callback(ctx, &mut probed_usage),
                 };
 
                 if has_memory.is_err() {
@@ -358,10 +347,12 @@ impl<'gc> Executor<'gc> {
                         top_state.frames.push(Frame::Error(ctx.memory_error()));
                     }
                 } else {
+                    // The result of a callback, also if it has been called by the VM.
+                    let mut called = None;
                     match top_state.frames.pop() {
                         Some(Frame::Callback { bottom, callback }) => {
                             fuel.consume(Self::FUEL_PER_CALLBACK);
-                            match callback.call(
+                            let result = callback.call(
                                 ctx,
                                 Execution {
                                     executor: self,
@@ -370,74 +361,12 @@ impl<'gc> Executor<'gc> {
                                     upper_frames: &top_state.frames,
                                 },
                                 Stack::new(&mut top_state.stack, bottom),
-                            ) {
-                                Ok(CallbackReturn::Retry) => {
-                                    if ctx.should_retry_allocation() {
-                                        top_state.frames.push(Frame::Callback { bottom, callback });
-                                        fuel.interrupt();
-                                    } else {
-                                        top_state.stack.truncate(bottom);
-                                        top_state.frames.push(Frame::Error(ctx.memory_error()));
-                                    }
-                                }
-                                Ok(CallbackReturn::Return) => {
-                                    top_state.return_to(bottom);
-                                }
-                                Ok(CallbackReturn::Sequence(sequence)) => {
-                                    top_state.frames.push(Frame::Sequence {
-                                        bottom,
-                                        sequence,
-                                        pending_error: None,
-                                    });
-                                }
-                                Ok(CallbackReturn::Call { function, then }) => {
-                                    if let Some(sequence) = then {
-                                        top_state.frames.push(Frame::Sequence {
-                                            bottom,
-                                            sequence,
-                                            pending_error: None,
-                                        });
-                                    }
-                                    top_state.push_call_or_error(ctx, bottom, function);
-                                }
-                                Ok(CallbackReturn::Yield { to_thread, then }) => {
-                                    if let Some(sequence) = then {
-                                        top_state.frames.push(Frame::Sequence {
-                                            bottom,
-                                            sequence,
-                                            pending_error: None,
-                                        });
-                                    }
-                                    do_yield(
-                                        ctx,
-                                        &mut state.thread_stack,
-                                        top_state,
-                                        to_thread,
-                                        bottom,
-                                    );
-                                }
-                                Ok(CallbackReturn::Resume { thread, then }) => {
-                                    if let Some(sequence) = then {
-                                        top_state.frames.push(Frame::Sequence {
-                                            bottom,
-                                            sequence,
-                                            pending_error: None,
-                                        });
-                                    }
-                                    do_resume(
-                                        ctx,
-                                        &mut state.thread_stack,
-                                        top_state,
-                                        thread,
-                                        bottom,
-                                    );
-                                }
-                                Err(err) => {
-                                    let err = callback_error(ctx, top_state.frames.last(), err);
-                                    top_state.stack.truncate(bottom);
-                                    top_state.frames.push(Frame::Error(err))
-                                }
-                            }
+                            );
+                            called = Some(CallbackResult {
+                                bottom,
+                                callback,
+                                result,
+                            });
                         }
                         Some(Frame::Sequence {
                             bottom,
@@ -558,6 +487,10 @@ impl<'gc> Executor<'gc> {
                                 state: top_state,
                                 thread: top_thread,
                                 fuel,
+                                executor: self,
+                                threads: &state.thread_stack,
+                                probed_usage: &mut probed_usage,
+                                called: &mut called,
                             };
                             match run_vm(ctx, lua_frame, Self::VM_GRANULARITY) {
                                 Err(err) => {
@@ -616,6 +549,76 @@ impl<'gc> Executor<'gc> {
                             }
                         }
                         _ => panic!("tried to step invalid frame type"),
+                    }
+
+                    if let Some(CallbackResult {
+                        bottom,
+                        callback,
+                        result,
+                    }) = called
+                    {
+                        match result {
+                            Ok(CallbackReturn::Retry) => {
+                                if ctx.should_retry_allocation() {
+                                    top_state.frames.push(Frame::Callback { bottom, callback });
+                                    fuel.interrupt();
+                                } else {
+                                    top_state.stack.truncate(bottom);
+                                    top_state.frames.push(Frame::Error(ctx.memory_error()));
+                                }
+                            }
+                            Ok(CallbackReturn::Return) => {
+                                top_state.return_to(bottom);
+                            }
+                            Ok(CallbackReturn::Sequence(sequence)) => {
+                                top_state.frames.push(Frame::Sequence {
+                                    bottom,
+                                    sequence,
+                                    pending_error: None,
+                                });
+                            }
+                            Ok(CallbackReturn::Call { function, then }) => {
+                                if let Some(sequence) = then {
+                                    top_state.frames.push(Frame::Sequence {
+                                        bottom,
+                                        sequence,
+                                        pending_error: None,
+                                    });
+                                }
+                                top_state.push_call_or_error(ctx, bottom, function);
+                            }
+                            Ok(CallbackReturn::Yield { to_thread, then }) => {
+                                if let Some(sequence) = then {
+                                    top_state.frames.push(Frame::Sequence {
+                                        bottom,
+                                        sequence,
+                                        pending_error: None,
+                                    });
+                                }
+                                do_yield(
+                                    ctx,
+                                    &mut state.thread_stack,
+                                    top_state,
+                                    to_thread,
+                                    bottom,
+                                );
+                            }
+                            Ok(CallbackReturn::Resume { thread, then }) => {
+                                if let Some(sequence) = then {
+                                    top_state.frames.push(Frame::Sequence {
+                                        bottom,
+                                        sequence,
+                                        pending_error: None,
+                                    });
+                                }
+                                do_resume(ctx, &mut state.thread_stack, top_state, thread, bottom);
+                            }
+                            Err(err) => {
+                                let err = callback_error(ctx, top_state.frames.last(), err);
+                                top_state.stack.truncate(bottom);
+                                top_state.frames.push(Frame::Error(err))
+                            }
+                        }
                     }
                 }
 
@@ -732,10 +735,10 @@ fn resume_error<'gc>(ctx: Context<'gc>, err: BadThreadMode) -> Error<'gc> {
 
 /// Execution state passed to callbacks when they are run by an `Executor`.
 pub struct Execution<'gc, 'a> {
-    executor: Executor<'gc>,
-    fuel: &'a mut Fuel,
-    threads: &'a [Thread<'gc>],
-    upper_frames: &'a [Frame<'gc>],
+    pub(super) executor: Executor<'gc>,
+    pub(super) fuel: &'a mut Fuel,
+    pub(super) threads: &'a [Thread<'gc>],
+    pub(super) upper_frames: &'a [Frame<'gc>],
 }
 
 impl<'gc, 'a> Execution<'gc, 'a> {

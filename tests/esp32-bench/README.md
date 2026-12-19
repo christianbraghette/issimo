@@ -13,17 +13,17 @@ Millions of instructions, `opt-level = "s"`, less is better. Both count fuel.
 
 | Benchmark  | issimo | wasmi | issimo / wasmi | Content                                         |
 | ---------- | -----: | ----: | -------------: | ----------------------------------------------- |
-| fib        |   48.6 |  26.0 |            1.9 | Function calls                                  |
-| integers   |   48.6 |  72.5 |            0.7 | Integer arithmetic                              |
-| floats     |   41.8 |  19.5 |            2.1 | Mandelbrot set                                  |
+| fib        |   48.5 |  26.0 |            1.9 | Function calls                                  |
+| integers   |   48.0 |  72.5 |            0.7 | Integer arithmetic                              |
+| floats     |   41.1 |  19.5 |            2.1 | Mandelbrot set                                  |
 | objects    |   10.7 |   5.2 |            2.1 | 300 small tables, or structs                    |
-| sieve      |   27.2 |  36.6 |            0.7 | Table, or array in linear memory                |
+| sieve      |   27.3 |  36.6 |            0.7 | Table, or array in linear memory                |
 | heapsort   |   17.1 |  13.0 |            1.3 | The same with reads and comparisons             |
-| strings    |    8.3 |  23.9 |            0.3 | Formatting, issimo does this in native code     |
-| host calls |   36.0 |  14.8 |            2.4 | Calls of a Rust function                        |
+| strings    |    6.7 |  23.9 |            0.3 | Formatting, issimo does this in native code     |
+| host calls |   17.8 |  14.8 |            1.2 | Calls of a Rust function                        |
 
-With `opt-level = 3`, wasmi needs 3 to 19% less instructions. issimo needs 5 to 22% less for calls, objects, and
-strings, but loops with arithmetic or arrays are not faster, or even up to 4% slower.
+With `opt-level = 3`, wasmi needs 3 to 19% less instructions. issimo needs 5 to 19% less for calls, objects, and
+strings, but loops with arithmetic or arrays are not faster, or even up to 3% slower.
 
 |                                   | issimo  | wasmi                                       |
 | --------------------------------- | ------: | ------------------------------------------- |

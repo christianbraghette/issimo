@@ -186,12 +186,18 @@ impl<'gc> Value<'gc> {
 
     /// Interprets Numbers, Integers, and Strings as a Number, if possible.
     pub fn to_number(self) -> Option<Number> {
-        self.to_constant().and_then(|c| c.to_number())
+        match self {
+            Value::Number(n) => Some(n),
+            _ => self.to_constant().and_then(|c| c.to_number()),
+        }
     }
 
     /// Interprets Numbers, Integers, and Strings as an Integer, if possible.
     pub fn to_integer(self) -> Option<Integer> {
-        self.to_constant().and_then(|c| c.to_integer())
+        match self {
+            Value::Integer(i) => Some(i),
+            _ => self.to_constant().and_then(|c| c.to_integer()),
+        }
     }
 
     /// Interprets Numbers, Integers, and Strings as a String, otherwise returns None.

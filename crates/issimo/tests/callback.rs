@@ -1,10 +1,11 @@
 #![cfg(feature = "compiler")]
 
-use std::pin::Pin;
+use std::{cell::Cell, pin::Pin};
 
 use issimo::{
     BoxSequence, Callback, CallbackReturn, Closure, Context, Error, Execution, Executor,
-    ExternError, Function, IntoValue, Lua, Sequence, SequencePoll, Stack, String, Thread, Value,
+    ExternError, Fuel, Function, Interrupt, IntoValue, Lua, Sequence, SequencePoll, Stack, String,
+    Thread, Value,
 };
 use issimo_gc::Collect;
 
@@ -305,4 +306,145 @@ fn resume_with_err() {
             _ => panic!("wrong error returned"),
         },
     );
+}
+
+fn run(lua: &mut Lua, source: &str) -> Result<(), ExternError> {
+    let closure = lua.load(Some("test"), source.as_bytes())?;
+    let executor = lua.enter(|ctx| ctx.stash(Executor::start(ctx, ctx.fetch(&closure).into(), ())));
+    lua.execute(&executor)
+}
+
+/// The VM calls callbacks directly, but has to leave everything except for a normal return to the `Executor`.
+#[test]
+fn results_of_callbacks() {
+    let mut lua = Lua::core();
+    lua.enter(|ctx| {
+        // Returns all arguments, and the line that it has been called from.
+        let echo = Callback::from_fn(&ctx, |_, exec, mut stack| {
+            let line = exec.upper_lua_frame().unwrap().current_line;
+            stack.push_back(Value::Integer(line.0 as i32 + 1));
+            Ok(CallbackReturn::Return)
+        });
+        ctx.set_global("echo", echo);
+
+        let calls = Cell::new(0);
+        let retry = Callback::from_fn(&ctx, move |_, _, stack| {
+            assert_eq!(stack.len(), 2);
+            calls.set(calls.get() + 1);
+            if calls.get() % 2 == 1 {
+                Ok(CallbackReturn::Retry)
+            } else {
+                Ok(CallbackReturn::Return)
+            }
+        });
+        ctx.set_global("retry", retry);
+
+        let call = Callback::from_fn(&ctx, |ctx, _, mut stack| {
+            let function = stack.from_front(ctx)?;
+            Ok(CallbackReturn::Call {
+                function,
+                then: None,
+            })
+        });
+        ctx.set_global("call", call);
+
+        let fail = Callback::from_fn(&ctx, |ctx, _, _| {
+            Err(Value::String(ctx.intern(b"failed")).into())
+        });
+        ctx.set_global("fail", fail);
+    });
+
+    run(
+        &mut lua,
+        r##"
+            local a, b, c, d = echo(1, 2)
+            assert(a == 1 and b == 2 and c == 2 and d == nil)
+            local a = echo(1, 2)
+            assert(a == 1)
+            echo(1, 2)
+            assert(select("#", echo()) == 1 and select("#", echo(nil, nil)) == 3)
+            local t = { echo(echo(echo(1))) }
+            assert(#t == 4 and t[1] == 1 and t[4] == 8)
+            local t = { echo(table.unpack({ 1, 2, 3 })) }
+            assert(#t == 4 and t[3] == 3)
+            local a, b, c, d, e, f, g, h, i, j, k, l = echo(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+            assert(a == 1 and j == 10 and k == 12 and l == nil)
+            local a, b, c, d, e, f, g, h, i, j, k, l = echo()
+            assert(a == 14 and b == nil and l == nil)
+
+            for i = 1, 10 do
+                local a, b, c = retry(i, "x")
+                assert(a == i and b == "x" and c == nil)
+                local a, b = call(function(x, y) return y, x end, 1, i)
+                assert(a == i and b == 1)
+                assert(call(call, call, echo, i) == i)
+                local ok, err = pcall(fail)
+                assert(not ok and err == "failed")
+                local ok, err = pcall(function() local x = fail(i) return x end)
+                assert(not ok and err == "failed")
+                local co = coroutine.wrap(function(...)
+                    local x = coroutine.yield(...)
+                    return x + 1
+                end)
+                assert(co(i) == i and co(5) == 6)
+            end
+        "##,
+    )
+    .unwrap();
+}
+
+/// After a callback has asked to stop, not a single instruction may be executed.
+#[test]
+fn stop_after_callback() {
+    static INTERRUPT: Interrupt = Interrupt::new();
+
+    let mut lua = Lua::core();
+    lua.enter(|ctx| {
+        let pause = Callback::from_fn(&ctx, |_, _, _| {
+            INTERRUPT.pause();
+            Ok(CallbackReturn::Return)
+        });
+        ctx.set_global("pause", pause);
+        let interrupt = Callback::from_fn(&ctx, |_, mut exec, _| {
+            exec.fuel().interrupt();
+            Ok(CallbackReturn::Return)
+        });
+        ctx.set_global("interrupt", interrupt);
+    });
+    let closure = lua
+        .load(
+            None,
+            b"n = 0 while n < 20 do pause() n = n + 1 interrupt() n = n + 1 end",
+        )
+        .unwrap();
+    let executor = lua.enter(|ctx| ctx.stash(Executor::start(ctx, ctx.fetch(&closure).into(), ())));
+    for expected in 0..20 {
+        let mut fuel = Fuel::with(i32::MAX).with_interrupt(&INTERRUPT);
+        lua.enter(|ctx| {
+            assert!(!ctx.fetch(&executor).step(ctx, &mut fuel).unwrap());
+            assert_eq!(ctx.get_global::<i32>("n").unwrap(), expected);
+        });
+        INTERRUPT.resume();
+    }
+    lua.execute::<()>(&executor).unwrap();
+}
+
+/// A loop that only calls callbacks has to use as much fuel as it always did.
+#[test]
+fn fuel_of_callbacks() {
+    let mut lua = Lua::core();
+    lua.enter(|ctx| {
+        let nothing = Callback::from_fn(&ctx, |_, _, _| Ok(CallbackReturn::Return));
+        ctx.set_global("nothing", nothing);
+    });
+    let closure = lua
+        .load(None, b"local f = nothing for i = 1, 1000 do f() end")
+        .unwrap();
+    let executor = lua.enter(|ctx| ctx.stash(Executor::start(ctx, ctx.fetch(&closure).into(), ())));
+    let mut fuel = Fuel::with(1_000_000);
+    assert!(lua
+        .enter(|ctx| ctx.fetch(&executor).step(ctx, &mut fuel))
+        .unwrap());
+    let used = (1_000_000 - fuel.remaining()) / 1000;
+    assert!((22..=25).contains(&used), "{used}");
 }

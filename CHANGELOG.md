@@ -49,6 +49,8 @@ The first version of issimo. These are all changes since it was forked from picc
 
 - The VM is about twice as fast, and simple loops three to four times. `FunctionPrototype::constants` contains
   `Value`s
+- Callbacks are called directly by the VM, which is about twice as fast. They have about 1KB less of the native stack
+  available
 - Every entry in the map part of a table needs 16 bytes instead of 20, and in the array part 5 instead of 8.
   `RawTable::array` and `array_mut` are replaced by `array_len`, `array_insert`, and `array_remove`
 - Large arrays in tables grow by half of their size instead of doubling it, so they need less memory

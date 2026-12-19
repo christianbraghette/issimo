@@ -5,7 +5,7 @@ use crate::{
     },
     opcode::{operation, tag, OpCode, Operation, RCIndex},
     table::{NextValue, RawTable},
-    thread::thread::MetaReturn,
+    thread::thread::{AfterCall, MetaReturn},
     types::{RegisterIndex, UpValueDescriptor, VarCount},
     Closure, Context, Function, Integer, Number, Table, Value,
 };
@@ -310,8 +310,13 @@ pub(super) fn run_vm<'gc>(
                     else {
                         unreachable!()
                     };
-                    frame!().call_function(ctx, func, args, returns)?;
-                    next_frame!();
+                    match frame!().call_function(ctx, func, args, returns)? {
+                        AfterCall::Continue => next_frame!(),
+                        AfterCall::Stop => {
+                            remaining -= 1;
+                            break 'frame;
+                        }
+                    }
                 }
 
                 tag!(TailCall) => {
