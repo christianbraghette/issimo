@@ -1,19 +1,23 @@
-use alloc::vec::Vec;
-use core::{cell::Cell, future, ops, task::Poll};
+use alloc::{rc::Rc, vec::Vec};
+use core::{cell::Cell, future, iter, mem, ops, task::Poll};
 
 use issimo_gc::{
-    arena::{CollectionPhase, Root},
-    lock::Lock,
+    arena::{self, CollectionPhase},
+    lock::{Lock, RefLock},
     metrics::{MemoryError, Metrics, Pacing},
-    Arena, Collect, Gc, Mutation, Rootable,
+    Arena, Collect, Collection, Finalization, Gc, Mutation, Rootable,
 };
 
 use crate::{
+    app::{Allocating, App, AppScope, AppShared},
     bytecode::{Bytecode, BytecodeError, Import, MissingImport},
     finalizers::Finalizers,
     meta_ops::MetaMethod,
     stash::{Fetchable, Stashable},
-    stdlib::{load_base, load_coroutine, load_math, load_string, load_table, load_utf8},
+    stdlib::{
+        load_base, load_collectgarbage, load_coroutine, load_math, load_random, load_string,
+        load_table, load_utf8,
+    },
     string::InternedStringSet,
     thread::BadThreadMode,
     Callback, Closure, Error, ExternError, FromMultiValue, FromValue, Fuel, Interrupt, IntoValue,
@@ -93,10 +97,10 @@ impl<'gc> Context<'gc> {
     }
 
     /// Calls `ctx.registry().singleton::<S>(ctx)`.
-    pub fn singleton<S>(self) -> &'gc Root<'gc, S>
+    pub fn singleton<S>(self) -> &'gc arena::Root<'gc, S>
     where
         S: for<'a> Rootable<'a> + 'static,
-        Root<'gc, S>: Sized + Singleton<'gc> + Collect,
+        arena::Root<'gc, S>: Sized + Singleton<'gc> + Collect,
     {
         self.state.registry.singleton::<S>(self)
     }
@@ -165,15 +169,33 @@ impl<'gc> Context<'gc> {
             MemoryState::Retrying => false,
             // Everything that is still allocated after a collection is in use, so another one is only
             // useful if there is a significant amount of new garbage.
-            MemoryState::Released => {
-                metrics.allocated_since_collection() > metrics.memory_usage() / 32 + 256
-            }
+            MemoryState::Released => match &self.state.app {
+                // The garbage of other apps doesn't matter here.
+                Some(app) if app.memory_limit.get().is_some() => {
+                    app.allocated_since_collection(metrics) > app.memory_usage(metrics) / 32 + 256
+                }
+                _ => metrics.allocated_since_collection() > metrics.memory_usage() / 32 + 256,
+            },
         };
         if retry {
             metrics.out_of_memory();
             self.state.memory_state.set(MemoryState::Retrying);
         }
         retry
+    }
+
+    /// Whether something has to be repeated after returning from the current call to `Lua::enter`.
+    pub(crate) fn is_retrying_allocation(self) -> bool {
+        self.state.memory_state.get() == MemoryState::Retrying
+    }
+
+    /// The result of `collectgarbage("count")`, in bytes. Apps can only see their own memory.
+    pub(crate) fn memory_in_use(self) -> usize {
+        let metrics = self.metrics();
+        match &self.state.app {
+            Some(app) => app.memory_usage(metrics),
+            None => metrics.total_allocation(),
+        }
     }
 
     /// Called whenever some progress has been made, after which any object may have become garbage.
@@ -212,8 +234,13 @@ impl<'gc> ops::Deref for Context<'gc> {
 ///
 /// This is the top-level `issimo` type. In order to load and call any Lua code, the first step is
 /// to create a `Lua` instance.
+///
+/// To run multiple programs that are isolated from each other, see [`Lua::create_app`].
 pub struct Lua {
-    arena: Arena<Rootable![State<'_>]>,
+    arena: Arena<Rootable![Root<'_>]>,
+    /// All methods use the state of this app instead of the main one.
+    app: Option<Rc<AppShared>>,
+    has_closed_apps: Rc<Cell<bool>>,
 }
 
 impl Default for Lua {
@@ -226,7 +253,9 @@ impl Lua {
     /// Create a new `Lua` instance with no parts of the stdlib loaded.
     pub fn empty() -> Self {
         Lua {
-            arena: Arena::<Rootable![State<'_>]>::new(|mc| State::new(mc)),
+            arena: Arena::<Rootable![Root<'_>]>::new(|mc| Root::new(mc)),
+            app: None,
+            has_closed_apps: Rc::default(),
         }
     }
 
@@ -235,6 +264,62 @@ impl Lua {
         let mut lua = Self::empty();
         lua.load_core();
         lua
+    }
+
+    /// Create an [`App`], which is isolated from everything else in this instance.
+    ///
+    /// It has no global variables at all. Use [`Lua::app`] to add the stdlib and other functions to it, and to
+    /// load a script.
+    ///
+    /// If scripts only run in apps then create this instance with [`Lua::empty`], to not load the stdlib once
+    /// more than necessary.
+    pub fn create_app(&mut self) -> App {
+        let shared = Rc::new(AppShared::new(self.has_closed_apps.clone()));
+        self.arena.mutate(|mc, root| {
+            let state = Gc::new(mc, State::for_app(mc, &root.main, Some(shared.clone())));
+            root.apps.borrow_mut(mc).push(state);
+        });
+        App::new(shared)
+    }
+
+    /// Use the methods of `Lua` for an app, until the returned value is dropped.
+    ///
+    /// ```
+    /// # use issimo::Lua;
+    /// # let mut lua = Lua::empty();
+    /// let app = lua.create_app();
+    /// let mut scope = lua.app(&app);
+    /// scope.load_core();
+    /// scope.load_print(|bytes| print!("{}", String::from_utf8_lossy(bytes)));
+    /// scope.enter(|ctx| {
+    ///     ctx.set_global("answer", 42);
+    /// });
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Methods of the returned value panic if the app belongs to another `Lua` instance.
+    pub fn app(&mut self, app: &App) -> AppScope<'_> {
+        AppScope::new(self, app)
+    }
+
+    pub(crate) fn replace_app(&mut self, app: Option<Rc<AppShared>>) -> Option<Rc<AppShared>> {
+        mem::replace(&mut self.app, app)
+    }
+
+    /// Remove all apps that are not used anymore.
+    fn remove_closed_apps(&mut self) {
+        if self.has_closed_apps.replace(false) {
+            self.arena.mutate(|mc, root| {
+                root.apps.borrow_mut(mc).retain(|state| {
+                    let is_closed = state.app.as_ref().is_some_and(|app| app.is_closed.get());
+                    if is_closed {
+                        root.main.finalizers.absorb(mc, &state.finalizers);
+                    }
+                    !is_closed
+                });
+            });
+        }
     }
 
     /// Load the core parts of the stdlib that do not allow performing any I/O.
@@ -248,15 +333,33 @@ impl Lua {
     ///   - `load_utf8`
     ///
     /// To make the firmware smaller, call only some of these functions, see [`stdlib`](crate::stdlib).
+    ///
+    /// An [`App`] shares all of these functions with other apps, which needs less memory. The tables are not
+    /// shared, so it can change them without any effect on others.
     pub fn load_core(&mut self) {
-        self.enter(|ctx| {
+        fn load<'gc>(ctx: Context<'gc>) {
             load_base(ctx);
             load_coroutine(ctx);
             load_math(ctx);
             load_string(ctx);
             load_table(ctx);
             load_utf8(ctx);
-        })
+        }
+
+        if self.app.is_none() {
+            self.enter(load);
+            return;
+        }
+
+        // No script can access this state, so it never changes.
+        self.arena.mutate(|mc, root| {
+            if root.libraries.get().is_none() {
+                let state = Gc::new(mc, State::for_app(mc, &root.main, None));
+                load(state.as_ref().ctx(mc));
+                root.libraries.set(mc, Some(state));
+            }
+        });
+        self.enter_root(|ctx, root| root.libraries.get().unwrap().copy_libraries(ctx));
     }
 
     /// Load only the `print` function, which will call the provided function with everything that has
@@ -325,8 +428,13 @@ impl Lua {
 
     /// The memory requested from the global allocator by this Lua context, including free space in
     /// the garbage collected heap.
+    ///
+    /// For an app this is [`App::memory_usage`].
     pub fn memory_usage(&self) -> usize {
-        self.gc_metrics().memory_usage()
+        match &self.app {
+            Some(app) => app.account.memory_usage(),
+            None => self.gc_metrics().memory_usage(),
+        }
     }
 
     /// Set the maximum value of [`Lua::memory_usage`].
@@ -337,8 +445,13 @@ impl Lua {
     ///
     /// This does not apply to small allocations, and to the ones done by Rust code with methods that
     /// can't return an error. There should always be a few KB of memory available beyond the limit.
+    ///
+    /// For an app this is [`App::set_memory_limit`].
     pub fn set_memory_limit(&mut self, limit: Option<usize>) {
-        self.gc_metrics().set_memory_limit(limit);
+        match &self.app {
+            Some(app) => app.memory_limit.set(limit),
+            None => self.gc_metrics().set_memory_limit(limit),
+        }
     }
 
     /// Set how deeply the source code of a script can be nested.
@@ -357,7 +470,7 @@ impl Lua {
     #[cfg(feature = "compiler")]
     pub fn set_max_nesting(&mut self, max_nesting: usize) {
         self.arena
-            .mutate(|_, state| state.max_nesting.set(max_nesting));
+            .mutate(|_, root| root.main.max_nesting.set(max_nesting));
     }
 
     /// Set the parameters used to decide when to collect garbage.
@@ -381,18 +494,21 @@ impl Lua {
         }
         self.finish_cycle(true);
         self.arena.metrics().take_memory_pressure();
+        let app = self.app.as_ref();
         self.arena
-            .mutate(|_, state| state.memory_state.set(MemoryState::Released));
+            .mutate(|_, root| root.state(app).memory_state.set(MemoryState::Released));
     }
 
     fn finish_cycle(&mut self, shrink_threads: bool) {
+        self.remove_closed_apps();
         if self.arena.collection_phase() != CollectionPhase::Sweeping {
             self.resurrect();
             self.arena.mark_all().unwrap().finalize(|fc, root| {
-                root.finalizers.finalize(fc);
-                root.strings.finalize(fc);
+                root.finalize(fc);
                 if shrink_threads {
-                    root.finalizers.shrink_threads(fc);
+                    for state in root.states() {
+                        state.finalizers.shrink_threads(fc);
+                    }
                 }
             });
         }
@@ -403,21 +519,34 @@ impl Lua {
 
     /// Find all objects that are not reachable, but have to be kept alive for some other reason.
     fn resurrect(&mut self) {
-        fn prepare(arena: &mut Arena<Rootable![State<'_>]>) {
-            while arena
-                .mark_all()
-                .unwrap()
-                .finalize(|fc, root| root.finalizers.prepare(fc))
-            {}
+        // Repeat this for all apps until there is nothing left in any of them. What is resurrected belongs to
+        // the memory of the app, so it has to be traced before continuing with the next one.
+        fn prepare(arena: &mut Arena<Rootable![Root<'_>]>) {
+            let count = arena.mutate(|_, root| root.states().count());
+            let mut finished = 0;
+            for index in (0..count).cycle() {
+                while arena.mark_all().unwrap().finalize(|fc, root| {
+                    let state = root.states().nth(index).unwrap();
+                    fc.count_memory(state.app.as_ref().map(|app| &app.account));
+                    state.finalizers.prepare(fc)
+                }) {
+                    finished = 0;
+                }
+                finished += 1;
+                if finished == count {
+                    break;
+                }
+            }
         }
 
         prepare(&mut self.arena);
-        if self
-            .arena
-            .mark_all()
-            .unwrap()
-            .finalize(|fc, root| root.finalizers.resurrect_finalized(fc))
-        {
+        if self.arena.mark_all().unwrap().finalize(|fc, root| {
+            // Not `any`, as every one of them has to resurrect its objects.
+            #[allow(clippy::unnecessary_fold)]
+            root.states().fold(false, |resurrected, state| {
+                state.finalizers.resurrect_finalized(fc) || resurrected
+            })
+        }) {
             prepare(&mut self.arena);
         }
     }
@@ -441,21 +570,44 @@ impl Lua {
     where
         F: for<'gc> FnOnce(Context<'gc>) -> T,
     {
+        self.enter_root(|ctx, _| f(ctx))
+    }
+
+    fn enter_root<F, T>(&mut self, f: F) -> T
+    where
+        F: for<'gc> FnOnce(Context<'gc>, &'gc Root<'gc>) -> T,
+    {
         const COLLECTOR_GRANULARITY: usize = 256 * core::mem::size_of::<usize>() / 2;
 
-        let r = self.arena.mutate(move |mc, state| f(state.ctx(mc)));
+        let app = self.app.as_ref();
+        let allocating = app.map(|app| Allocating::new(app, self.arena.metrics()));
+        let r = self
+            .arena
+            .mutate(move |mc, root| f(root.state(app).ctx(mc), root));
+        drop(allocating);
 
         let metrics = self.arena.metrics();
         // As the limit gets closer, allow for less and less garbage. Not everything is able to wait for
         // a collection when there is no more memory.
-        let is_near_limit = metrics.memory_limit().is_some_and(|limit| {
-            metrics.memory_usage() > limit - limit / 4
-                && metrics.allocated_since_collection() > limit / 16
+        let is_near = |limit: Option<usize>, usage: usize, allocated: usize| {
+            limit.is_some_and(|limit| usage > limit - limit / 4 && allocated > limit / 16)
+        };
+        let is_near_limit = is_near(
+            metrics.memory_limit(),
+            metrics.memory_usage(),
+            metrics.allocated_since_collection(),
+        ) || app.is_some_and(|app| {
+            is_near(
+                app.memory_limit.get(),
+                app.account.memory_usage(),
+                app.account.allocated_since_collection(),
+            )
         });
         if metrics.take_memory_pressure() || is_near_limit {
             self.release_memory();
             return r;
         }
+        self.remove_closed_apps();
 
         if self.arena.metrics().allocation_debt() > COLLECTOR_GRANULARITY {
             if self.arena.collection_phase() == CollectionPhase::Sweeping {
@@ -463,10 +615,10 @@ impl Lua {
             } else {
                 if self.arena.mark_debt().is_some() {
                     self.resurrect();
-                    self.arena.mark_all().unwrap().finalize(|fc, root| {
-                        root.finalizers.finalize(fc);
-                        root.strings.finalize(fc);
-                    });
+                    self.arena
+                        .mark_all()
+                        .unwrap()
+                        .finalize(|fc, root| root.finalize(fc));
                     // Immediately transition to `CollectionPhase::Sweeping`.
                     self.arena.mark_all().unwrap().start_sweeping();
                 }
@@ -620,10 +772,10 @@ impl Lua {
 
 // Garbage can't be collected while running, so on systems with little memory we should not do this for
 // too long.
-const FUEL_PER_GC: i32 = 1024;
+pub(crate) const FUEL_PER_GC: i32 = 1024;
 
 /// Let the async executor run other tasks.
-async fn yield_now() {
+pub(crate) async fn yield_now() {
     let mut yielded = false;
     future::poll_fn(|cx| {
         if yielded {
@@ -658,9 +810,78 @@ pub(crate) struct Iterators<'gc> {
     pub ipairs: Option<Callback<'gc>>,
 }
 
-#[derive(Copy, Clone, Collect)]
+struct Root<'gc> {
+    main: State<'gc>,
+    /// The stdlib that is shared by all apps, if any of them uses it.
+    libraries: Gc<'gc, Lock<Option<Gc<'gc, State<'gc>>>>>,
+    apps: Gc<'gc, RefLock<Vec<Gc<'gc, State<'gc>>>>>,
+}
+
+// SAFETY: `trace` traces all of the fields.
+unsafe impl<'gc> Collect for Root<'gc> {
+    fn trace(&self, cc: &Collection) {
+        self.main.trace(cc);
+        self.libraries.trace(cc);
+        self.apps.trace(cc);
+    }
+
+    fn trace_part(&self, index: usize, cc: &Collection) -> bool {
+        let Some(index) = index.checked_sub(1) else {
+            // This comes first, because what is shared does not belong to any of the apps.
+            self.libraries.trace(cc);
+            self.main.strings.trace(cc);
+            return true;
+        };
+        let apps = self.apps.borrow();
+        let Some(state) = apps.get(index) else {
+            return false;
+        };
+        if let Some(app) = &state.app {
+            cc.count_memory(&app.account);
+        }
+        state.trace(cc);
+        true
+    }
+}
+
+impl<'gc> Root<'gc> {
+    fn new(mc: &Mutation<'gc>) -> Self {
+        Self {
+            main: State::new(mc),
+            libraries: Gc::new(mc, Lock::new(None)),
+            apps: Gc::new(mc, RefLock::default()),
+        }
+    }
+
+    fn state(&'gc self, app: Option<&Rc<AppShared>>) -> &'gc State<'gc> {
+        let Some(app) = app else {
+            return &self.main;
+        };
+        self.states()
+            .find(|state| state.app.as_ref().is_some_and(|a| Rc::ptr_eq(a, app)))
+            .expect("the app belongs to another `Lua` instance")
+    }
+
+    /// The main state, and then the ones of all apps.
+    fn states(&'gc self) -> impl Iterator<Item = &'gc State<'gc>> {
+        let app = |index: usize| Some(Gc::as_ref(self.apps.borrow().get(index).copied()?));
+        iter::once(&self.main).chain((0..).map_while(app))
+    }
+
+    fn finalize(&'gc self, fc: &Finalization<'gc>) {
+        for state in self.states() {
+            state.finalizers.finalize(fc);
+        }
+        self.main.strings.finalize(fc);
+    }
+}
+
+/// The environment of Lua code, which is either the main one or belongs to an app.
+#[derive(Collect)]
 #[collect(no_drop)]
 struct State<'gc> {
+    #[collect(require_static)]
+    app: Option<Rc<AppShared>>,
     globals: Table<'gc>,
     registry: Registry<'gc>,
     strings: InternedStringSet<'gc>,
@@ -680,6 +901,7 @@ impl<'gc> State<'gc> {
         // This has to be available even if there is no more memory.
         strings.intern_static(mc, Error::OUT_OF_MEMORY.as_bytes());
         Self {
+            app: None,
             globals: Table::new(mc),
             registry: Registry::new(mc),
             strings,
@@ -695,6 +917,55 @@ impl<'gc> State<'gc> {
             ),
             #[cfg(feature = "compiler")]
             max_nesting: Gc::new_static(mc, Cell::new(DEFAULT_MAX_NESTING)),
+        }
+    }
+
+    /// Create an isolated state. It is not possible to change anything that it shares with the main state.
+    fn for_app(mc: &Mutation<'gc>, main: &Self, app: Option<Rc<AppShared>>) -> State<'gc> {
+        Self {
+            app,
+            globals: Table::new(mc),
+            registry: Registry::new(mc),
+            strings: main.strings,
+            finalizers: Finalizers::new(mc),
+            memory_state: Gc::new_static(mc, Cell::new(MemoryState::Normal)),
+            memory_error: main.memory_error,
+            string_metatable: Gc::new(mc, Lock::new(None)),
+            iterators: Gc::new(mc, Lock::new(Iterators::default())),
+            index_names: main.index_names,
+            #[cfg(feature = "compiler")]
+            max_nesting: main.max_nesting,
+        }
+    }
+
+    /// Load the stdlib from this state into another one. Functions are shared, and tables are copied.
+    fn copy_libraries(&self, ctx: Context<'gc>) {
+        for (name, value) in self.globals.iter() {
+            let value = match value {
+                Value::Table(globals) if globals == self.globals => ctx.globals().into(),
+                Value::Table(library) => {
+                    let copy = Table::new(&ctx);
+                    for (key, value) in library.iter() {
+                        copy.set_unlimited(ctx, key, value).unwrap();
+                    }
+                    copy.into()
+                }
+                value => value,
+            };
+            ctx.globals().set_unlimited(ctx, name, value).unwrap();
+        }
+        ctx.set_iterators(self.iterators.get());
+
+        // These functions have an internal state.
+        load_collectgarbage(ctx);
+        if let Value::Table(math) = ctx.get_global_value("math") {
+            load_random(ctx, math);
+        }
+
+        if let string @ Value::Table(_) = ctx.get_global_value("string") {
+            let metatable = Table::new(&ctx);
+            metatable.set_field(ctx, MetaMethod::Index.name(), string);
+            ctx.set_string_metatable(Some(metatable));
         }
     }
 

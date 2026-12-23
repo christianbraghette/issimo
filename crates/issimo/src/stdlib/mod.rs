@@ -18,3 +18,4 @@ pub use self::{
     base::load_base, coroutine::load_coroutine, io::load_print, math::load_math,
     require::load_require, string::load_string, table::load_table, utf8::load_utf8,
 };
+pub(crate) use self::{base::load_collectgarbage, math::load_random};

@@ -9,7 +9,8 @@ use crate::{
     Context,
 };
 
-/// A type which can have a single registered value per [`Lua`](crate::Lua) instance.
+/// A type which can have a single registered value per [`Lua`](crate::Lua) instance, and another one for
+/// every [`App`](crate::App).
 ///
 /// By implementing this trait, you can store things like metatables globally per `Lua` instance,
 /// and avoid needlessly duplicating the same values.
@@ -25,7 +26,8 @@ impl<'gc, T: Default> Singleton<'gc> for T {
 
 /// A collection of stashed values and [`Singleton`]s.
 ///
-/// Generally, there is one globally accessible `Registry` per [`Lua`](crate::Lua) instance.
+/// There is one globally accessible `Registry` per [`Lua`](crate::Lua) instance, and another one for every
+/// [`App`](crate::App).
 #[derive(Copy, Clone, Collect)]
 #[collect(no_drop)]
 pub struct Registry<'gc> {

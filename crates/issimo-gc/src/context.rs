@@ -14,7 +14,7 @@ use crate::{
     collect::Collect,
     dyn_sized::DynSized,
     heap::{Heap, Policy, SweepBudget, SweepStep},
-    metrics::{MemoryError, Metrics},
+    metrics::{Account, MemoryError, Metrics},
     types::{box_size, CollectVtable, GcBox, GcColor, Invariant, WORD},
     Gc,
 };
@@ -180,6 +180,12 @@ impl<'gc> Finalization<'gc> {
     pub(crate) fn resurrect(&self, gc_box: GcBox) {
         self.context.resurrect(gc_box)
     }
+
+    /// Add everything that is resurrected from now on to an [`Account`], including what is only reachable from
+    /// there. This ends with the next call, or when the arena starts sweeping.
+    pub fn count_memory(&self, account: Option<&Account>) {
+        self.context.count_memory(account, false);
+    }
 }
 
 /// Handle value given by arena callbacks during garbage collection, which must be passed through
@@ -193,6 +199,21 @@ impl Collection {
     #[inline]
     pub fn metrics(&self) -> &Metrics {
         self.context.metrics()
+    }
+
+    /// Set the [`Account`] for the current part of the arena, replacing the result of the previous cycle.
+    ///
+    /// This must only be called by [`Collect::trace_part`], otherwise the result is not useful.
+    pub fn count_memory(&self, account: &Account) {
+        self.context.count_memory(Some(account), true);
+    }
+
+    /// Called while tracing an object to count memory that it owns outside of the arena. This has no other
+    /// effect, see also [`Metrics::mark_external_allocation`].
+    #[inline]
+    pub fn count_external(&self, bytes: usize) {
+        let counted = &self.context.counted_external;
+        counted.set(counted.get().saturating_add(bytes));
     }
 
     #[inline]
@@ -245,6 +266,12 @@ pub(crate) struct Context {
     phase: Cell<Phase>,
 
     root_needs_trace: Cell<bool>,
+    /// The next part of the root object to trace, or `None` if all of them have been traced.
+    next_part: Cell<Option<usize>>,
+    /// What is being traced belongs to this account.
+    count: RefCell<Option<Count>>,
+    /// All external memory of traced objects, only differences of this are used.
+    counted_external: Cell<usize>,
 
     heap: RefCell<Heap>,
 
@@ -265,6 +292,14 @@ pub(crate) struct Context {
     gray_scan_capacity: Cell<usize>,
 }
 
+struct Count {
+    account: Account,
+    /// The total when this was started.
+    start: usize,
+    /// Whether this is everything that belongs to the account.
+    is_complete: bool,
+}
+
 impl Drop for Context {
     fn drop(&mut self) {
         let heap = mem::replace(self.heap.get_mut(), Heap::new(self.metrics.clone()));
@@ -279,6 +314,9 @@ impl Context {
         Context {
             phase: Cell::new(Phase::Sleep),
             root_needs_trace: Cell::new(true),
+            next_part: Cell::new(None),
+            count: RefCell::new(None),
+            counted_external: Cell::new(0),
             heap: RefCell::new(Heap::new(metrics.clone())),
             metrics,
             gray: RefCell::new(Vec::new()),
@@ -332,6 +370,31 @@ impl Context {
             || !self.gray_again.borrow().is_empty()
             || self.root_needs_trace.get()
             || self.gray_scan_remaining.get() != 0
+    }
+
+    fn count_memory(&self, account: Option<&Account>, is_complete: bool) {
+        let total = self
+            .metrics
+            .traced_gc_bytes()
+            .wrapping_add(self.counted_external.get());
+        let count = account.map(|account| {
+            if is_complete {
+                account.start_count();
+            }
+            Count {
+                account: account.clone(),
+                start: total,
+                is_complete,
+            }
+        });
+        if let Some(previous) = self.count.replace(count) {
+            let bytes = total.wrapping_sub(previous.start);
+            if previous.is_complete {
+                previous.account.finish_count(bytes);
+            } else {
+                previous.account.add_counted(bytes);
+            }
+        }
     }
 
     /// Enqueue an object which has just become gray.
@@ -418,6 +481,7 @@ impl Context {
                 Phase::Sleep => {
                     // Immediately enter the mark phase; no need to update metrics here.
                     self.phase.set(Phase::Mark);
+                    self.next_part.set(Some(0));
                 }
                 Phase::Mark => {
                     if self.mark(root, budget) {
@@ -426,6 +490,7 @@ impl Context {
                     if early_stop == Some(EarlyStop::BeforeSweep) {
                         return;
                     }
+                    self.count_memory(None, false);
                     // If we have no gray objects left, we enter the sweep phase.
                     self.phase.set(Phase::Sweep);
                     self.heap.borrow_mut().start_sweep();
@@ -484,7 +549,7 @@ impl Context {
     /// Trace one object. Returns false if there is nothing left to trace.
     fn mark_step<R: Collect + ?Sized>(&self, root: &R) -> bool {
         // We look for an object first in the normal gray queue, then for all objects which did not fit in
-        // there, and then in the "gray again" queue. Objects from the normal gray queue count as regular
+        // there, and then (after all parts of the root object) in the "gray again" queue. Objects from the normal gray queue count as regular
         // work, but objects which are gray a second time have already been counted as work, so we don't
         // double count them. Processing "gray again" objects last also gives them more time to be mutated
         // again without triggering another write barrier.
@@ -492,6 +557,12 @@ impl Context {
         let next_gray = if let Some(gc_box) = gray {
             self.metrics.mark_gc_traced(gc_box.size_of_box());
             Some(gc_box)
+        } else if let Some(part) = self.next_part.get() {
+            // Everything that belongs to the previous part has been traced.
+            self.count_memory(None, false);
+            let has_part = root.trace_part(part, self.collection_context());
+            self.next_part.set(has_part.then_some(part + 1));
+            return true;
         } else {
             let mut gray_again = self.gray_again.borrow_mut();
             loop {

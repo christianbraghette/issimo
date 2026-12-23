@@ -209,6 +209,50 @@ of a single script, for example to show it to the user.
 optional and not in the list, like `if set_led then` or `pcall(require, "com.acme.display")`. Scripts can also access
 globals in ways that the compiler can't see, so this does not replace a decision about what is made available.
 
+## Apps
+
+Several scripts can run in the same `Lua` instance, isolated from each other. Every `App` has its own global
+variables, stdlib, modules, registry, and memory limit. Apps share the heap and the garbage collector, so an app
+with the core stdlib needs about 5.6KB on an ESP32, instead of a separate `Lua` instance with its own heap:
+
+```rust,ignore
+let mut lua = Lua::empty();
+let mut apps = Vec::new();
+for script in [CLOCK, WEATHER] {
+    let mut app = lua.create_app();
+    app.set_memory_limit(Some(32 * 1024));
+
+    // All methods of `Lua` now use the app.
+    let mut scope = lua.app(&app);
+    scope.load_core();
+    scope.load_print(|bytes| uart_write(bytes));
+    scope.load_require(|name| find_module(name));
+    let main = scope.load_bytecode(script)?;
+    drop(scope);
+
+    app.start(&mut lua, &main);
+    apps.push(app);
+}
+
+lua.run_apps(&mut apps, |lua, index, app, result| {
+    // Called when an app has finished or failed, it can be started again here.
+});
+```
+
+  * An app can only use what has been added to it. Changing `string`, `_G`, or the metatable of strings does not
+    affect any other one.
+  * An app that needs more than its limit gets the error `"not enough memory"`, while the others continue. The
+    limit of the `Lua` instance still applies to all of them together, so every app should have one. The garbage
+    collector counts everything that an app can reach, `App::memory_usage` returns the result.
+  * `run_apps` gives turns of 1024 units of fuel to every app. A script ends its turn with `coroutine.yield()`
+    outside of any coroutine, which it should do while it waits for something. If it has used more fuel in a slow
+    callback then it skips turns until the others have caught up. `run_apps_async` also shares the CPU with other
+    tasks, and `App::step` runs a single app.
+  * Values can't be moved from one app to another, also not by Rust code: stashed values can only be fetched in the
+    app that has stashed them. Create callbacks for each app separately, with `lua.app(&app).enter(...)`.
+  * Dropping an `App` removes it. Its memory is released by the next collection, its `__gc` metamethods are not
+    called.
+
 ## Memory
 
   * `Lua::set_memory_limit` sets the maximum amount of memory. Leave at least 8KB available to the allocator
@@ -263,6 +307,8 @@ resources that they use. Some things to be aware of:
   * String hashes are not randomized, so a script can make its own table accesses slow with many collisions.
   * `tostring` of a table or function contains an address in RAM.
   * There is no protection from side channel attacks.
+  * Apps are isolated from each other, but share the CPU and the memory of the instance. An app that runs in a loop
+    without a limit on its memory can still use all of it.
 
 Most of the code is safe Rust, and `unsafe` is never needed to use the API. The unsafe parts are mainly the
 garbage collector, strings, userdata, and the implementation of async sequences.

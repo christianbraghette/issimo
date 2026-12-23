@@ -36,4 +36,16 @@ pub unsafe trait Collect {
     /// held values to ensure this.
     #[inline]
     fn trace(&self, _cc: &Collection) {}
+
+    /// If this is the root of an arena, trace only one of its parts. Returns false if there is no part with
+    /// this index.
+    ///
+    /// Every cycle starts by calling this with increasing indices, and everything that is reachable from one
+    /// part is marked before continuing with the next one. This makes it possible to count how much memory
+    /// each of them is using, with [`Collection::count_memory`]. Afterwards there is always a normal call to
+    /// `Collect::trace`, which still has to trace all of the parts.
+    #[inline]
+    fn trace_part(&self, _index: usize, _cc: &Collection) -> bool {
+        false
+    }
 }

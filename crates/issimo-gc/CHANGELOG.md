@@ -17,6 +17,7 @@ The first version of issimo-gc. These are all changes since the fork from revisi
 * The default timing factor is 0.5 instead of 1.5.
 * Add `GcVec::trace_buffer`, for collections with weak references.
 * Add a memory limit, and methods that return a `MemoryError` instead of aborting.
+* Add `Collect::trace_part` and `Account`, to count the memory that belongs to each part of the root object.
 
 ## Before the fork
 

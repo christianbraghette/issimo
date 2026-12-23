@@ -40,6 +40,8 @@ The first version of issimo. These are all changes since it was forked from picc
 - `Bytecode::imports`, `Lua::has_import`, `Lua::missing_imports`, and `issimo-luac --imports`, to check that
   everything a script and its modules need is available before running it
 - `Lua::load_require`, for modules with a unique name that are provided by the firmware
+- `App`, to run isolated scripts in the same `Lua` instance with their own globals, stdlib, registry, and memory
+  limit. Add `Lua::create_app`, `Lua::app`, `Lua::run_apps`, and `Lua::run_apps_async`
 - `Lua::load_print`, `Lua::set_gc_pacing`, `Lua::memory_usage`, and `Lua::reserved_memory`
 
 - Variables with the attribute `<close>`, weak tables, and `__gc`, `__close`, `__name`, and `__metatable`

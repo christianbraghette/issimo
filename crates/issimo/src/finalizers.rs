@@ -188,6 +188,17 @@ impl<'gc> Finalizers<'gc> {
         }
     }
 
+    /// Take over everything from an app that has been removed, except for calling its `__gc` metamethods. Some
+    /// objects may still be alive, and the upvalues of threads have to be closed.
+    pub(crate) fn absorb(&self, mc: &Mutation<'gc>, removed: &Self) {
+        let mut removed = removed.0.borrow_mut(mc);
+        let state = &mut *self.0.borrow_mut(mc);
+        state.threads.append(&mut removed.threads);
+        state.weak_tables.append(&mut removed.weak_tables);
+        removed.finalized_tables.clear();
+        removed.pending.clear();
+    }
+
     /// Release the unused memory in the stacks of all threads.
     pub(crate) fn shrink_threads(&self, fc: &Finalization<'gc>) {
         for &ptr in &self.0.borrow().threads {

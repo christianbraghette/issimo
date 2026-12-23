@@ -67,6 +67,7 @@ fn main() -> ! {
         ("require_from_flash", &require_from_flash),
         ("memory_limit", &memory_limit),
         ("heap_exhausted", &heap_exhausted),
+        ("apps", &apps),
         ("nesting_stack_usage", &nesting_stack_usage),
     ];
     for (name, test) in tests {
@@ -275,6 +276,52 @@ fn memory_limit() {
     lua.set_memory_limit(Some(limit));
     run_endless(&mut lua);
     assert!(lua.memory_usage() <= limit);
+}
+
+/// Every app gets its own memory limit, while another one keeps running.
+fn apps() {
+    let mut lua = Lua::empty();
+    lua.set_memory_limit(Some(HEAP_SIZE - 16 * 1024));
+    lua.gc_collect();
+    let empty = lua.total_memory();
+    let mut apps = Vec::new();
+    for source in [
+        "local t = {} while true do t[#t + 1] = { #t } end",
+        "local n = 0 for i = 1, 2000 do local t = { i, tostring(i) } n = n + #t[2] coroutine.yield() end assert(n == 6893)",
+        "local s = 'abcdefgh' while true do s = s .. s end",
+        "local f = nil while true do local g = f f = function() return g end end",
+    ] {
+        let mut app = lua.create_app();
+        app.set_memory_limit(Some(32 * 1024));
+        let main = {
+            let mut scope = lua.app(&app);
+            scope.load_core();
+            scope.load(None, source.as_bytes()).unwrap()
+        };
+        app.start(&mut lua, &main);
+        apps.push(app);
+    }
+    lua.gc_collect();
+    println!(
+        "  {} bytes for each app with the core stdlib",
+        (lua.total_memory() - empty) / apps.len()
+    );
+
+    let mut results = Vec::new();
+    lua.run_apps(&mut apps, |_, index, _, result| {
+        results.push((index, result.map_err(|err| format!("{err}"))))
+    });
+    results.sort_by_key(|(index, _)| *index);
+    for (index, result) in results {
+        match index {
+            1 => assert!(result.is_ok(), "{result:?}"),
+            _ => assert_eq!(result.unwrap_err(), "runtime error: not enough memory"),
+        }
+    }
+    lua.gc_collect();
+    for app in &apps {
+        assert!(app.memory_usage() < 32 * 1024, "{}", app.memory_usage());
+    }
 }
 
 /// Without any limit, so that the allocator itself fails.

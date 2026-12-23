@@ -449,6 +449,16 @@ pub fn load_base<'gc>(ctx: Context<'gc>) {
         }),
     );
 
+    load_collectgarbage(ctx);
+
+    #[cfg(feature = "compiler")]
+    ctx.set_global("load", Callback::from_fn(&ctx, super::load::load));
+
+    ctx.set_global("_G", ctx.globals());
+    ctx.set_global("_VERSION", "Lua 5.4");
+}
+
+pub(crate) fn load_collectgarbage<'gc>(ctx: Context<'gc>) {
     // This has no other effect than returning it again.
     let is_generational = Cell::new(false);
     ctx.set_global(
@@ -457,7 +467,7 @@ pub fn load_base<'gc>(ctx: Context<'gc>) {
             let option = stack.consume::<Option<String>>(ctx)?;
             match option.map_or(&b"collect"[..], |s| s.as_bytes()) {
                 b"count" => {
-                    stack.replace(ctx, ctx.metrics().total_allocation() as Number / 1024.0);
+                    stack.replace(ctx, ctx.memory_in_use() as Number / 1024.0);
                 }
                 option @ (b"collect" | b"step") => {
                     // This is only possible outside of the arena. It is done after returning from this
@@ -489,12 +499,6 @@ pub fn load_base<'gc>(ctx: Context<'gc>) {
             Ok(CallbackReturn::Return)
         }),
     );
-
-    #[cfg(feature = "compiler")]
-    ctx.set_global("load", Callback::from_fn(&ctx, super::load::load));
-
-    ctx.set_global("_G", ctx.globals());
-    ctx.set_global("_VERSION", "Lua 5.4");
 }
 
 /// Makes sure that a `__tostring` metamethod has returned a string.

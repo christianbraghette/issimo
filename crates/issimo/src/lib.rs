@@ -5,6 +5,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod any;
+pub mod app;
 pub mod async_callback;
 pub mod bytecode;
 pub mod callback;
@@ -37,6 +38,7 @@ pub mod value;
 pub use issimo_gc::metrics::MemoryError;
 
 pub use self::{
+    app::{App, AppScope},
     async_callback::{async_sequence, SequenceReturn},
     bytecode::BytecodeError,
     callback::{BoxSequence, Callback, CallbackFn, CallbackReturn, Sequence, SequencePoll},

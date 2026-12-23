@@ -327,7 +327,9 @@ unsafe impl<'gc> Collect for BoxSequence<'gc> {
     fn trace(&self, cc: &issimo_gc::Collection) {
         // SAFETY: We have to manually implement `Collect` for `BoxSequence<'gc>` because `issimo-gc`
         // does not provide `Collect` impls for `Pin<T>`.
-        self.0.as_ref().get_ref().trace(cc);
+        let sequence = self.0.as_ref().get_ref();
+        cc.count_external(core::mem::size_of_val(sequence));
+        sequence.trace(cc);
     }
 }
 

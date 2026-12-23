@@ -185,6 +185,7 @@ unsafe impl<T: Collect + ?Sized, A: Collect + Allocator> Collect for boxed::Box<
     #[inline]
     fn trace(&self, cc: &Collection) {
         boxed::Box::allocator(self).trace(cc);
+        cc.count_external(core::mem::size_of_val::<T>(self));
         (**self).trace(cc)
     }
 }
@@ -198,6 +199,7 @@ unsafe impl<T: Collect, A: Collect + Allocator> Collect for vec::Vec<T, A> {
     #[inline]
     fn trace(&self, cc: &Collection) {
         self.allocator().trace(cc);
+        cc.count_external(self.capacity() * core::mem::size_of::<T>());
         for v in self {
             v.trace(cc);
         }

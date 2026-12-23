@@ -42,7 +42,7 @@ in PUC-Rio Lua.
 
 | Function            | Difference                                                                        |
 | ------------------- | --------------------------------------------------------------------------------- |
-| `collectgarbage`    | `"stop"`, `"restart"`, and changing the mode have no effect, only the firmware can configure the garbage collector. `"step"` always does a full collection |
+| `collectgarbage`    | `"stop"`, `"restart"`, and changing the mode have no effect, only the firmware can configure the garbage collector. `"step"` always does a full collection. In an app, `"count"` is only the memory of the app |
 | `load`              | Only available with the `compiler` feature, and only for source code              |
 | `print`             | Only available after the firmware has called `Lua::load_print`                    |
 | `require`           | Only available after the firmware has called `Lua::load_require`, which finds the modules. Returns only the module, and a module that requires itself is an error |

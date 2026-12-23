@@ -110,6 +110,58 @@ impl fmt::Display for MemoryError {
 
 impl core::error::Error for MemoryError {}
 
+/// The memory that belongs to one part of an arena, see [`Collect::trace_part`](crate::Collect::trace_part).
+///
+/// The collector counts everything that is reachable from this part in every cycle. Objects that are
+/// reachable from more than one part are only counted for the first one. What has been allocated since then is
+/// not known to the collector, and has to be added with [`Account::add_allocated`]. So this is never less than
+/// the memory which is really in use, but can contain garbage.
+#[derive(Debug, Clone, Default)]
+pub struct Account(Rc<AccountInner>);
+
+#[derive(Debug, Default)]
+struct AccountInner {
+    live: Cell<usize>,
+    allocated: Cell<usize>,
+}
+
+impl Account {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn memory_usage(&self) -> usize {
+        self.0.live.get().saturating_add(self.0.allocated.get())
+    }
+
+    /// The memory that has been allocated since the collector has counted it, which is an upper bound for how
+    /// much could be freed by another collection.
+    #[inline]
+    pub fn allocated_since_collection(&self) -> usize {
+        self.0.allocated.get()
+    }
+
+    #[inline]
+    pub fn add_allocated(&self, bytes: usize) {
+        add(&self.0.allocated, bytes);
+    }
+
+    /// Everything that exists is now going to be counted, but the result is not known until this is done.
+    pub(crate) fn start_count(&self) {
+        self.0.live.set(self.memory_usage());
+        self.0.allocated.set(0);
+    }
+
+    pub(crate) fn finish_count(&self, bytes: usize) {
+        self.0.live.set(bytes);
+    }
+
+    pub(crate) fn add_counted(&self, bytes: usize) {
+        add(&self.0.live, bytes);
+    }
+}
+
 /// Objects which are kept while sweeping count as this fraction of the same amount of traced memory. Without
 /// this, a single step could have to look at all of the objects if most of them are alive.
 pub(crate) const KEPT_WORK: usize = 4;
@@ -415,6 +467,11 @@ impl Metrics {
     pub(crate) fn mark_gcs_remembered(&self, count: usize, bytes: usize) {
         add(&self.0.remembered_gcs, count);
         add(&self.0.remembered_gc_bytes, bytes);
+    }
+
+    #[inline]
+    pub(crate) fn traced_gc_bytes(&self) -> usize {
+        self.0.traced_gc_bytes.get()
     }
 
     /// The external memory that every object owns on average.
