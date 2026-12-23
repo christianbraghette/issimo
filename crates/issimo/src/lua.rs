@@ -15,8 +15,8 @@ use crate::{
     meta_ops::MetaMethod,
     stash::{Fetchable, Stashable},
     stdlib::{
-        load_base, load_collectgarbage, load_coroutine, load_math, load_random, load_string,
-        load_table, load_utf8,
+        load_base, load_collectgarbage, load_coroutine, load_debug, load_math, load_random,
+        load_string, load_table, load_utf8,
     },
     string::InternedStringSet,
     thread::BadThreadMode,
@@ -327,6 +327,7 @@ impl Lua {
     /// Calls:
     ///   - `load_base`
     ///   - `load_coroutine`
+    ///   - `load_debug`
     ///   - `load_math`
     ///   - `load_string`
     ///   - `load_table`
@@ -340,6 +341,7 @@ impl Lua {
         fn load<'gc>(ctx: Context<'gc>) {
             load_base(ctx);
             load_coroutine(ctx);
+            load_debug(ctx);
             load_math(ctx);
             load_string(ctx);
             load_table(ctx);
@@ -367,6 +369,32 @@ impl Lua {
     pub fn load_print(&mut self, write: impl Fn(&[u8]) + 'static) {
         self.enter(|ctx| {
             crate::stdlib::load_print(ctx, write);
+        })
+    }
+
+    /// Load only the `warn` function, which will call the provided function with every warning.
+    ///
+    /// The message is given in pieces, one for each argument of `warn`, without a line break at the end.
+    /// Warnings are on from the start, scripts can turn them off with `warn("@off")`.
+    pub fn load_warn(&mut self, write: impl Fn(&[&[u8]]) + 'static) {
+        self.enter(|ctx| {
+            crate::stdlib::load_warn(ctx, write);
+        })
+    }
+
+    /// Load the `os` library with `os.clock`, `os.date`, `os.difftime`, and `os.time`, which use the clocks
+    /// of the firmware.
+    ///
+    /// `clock` returns microseconds since a fixed point, like the start of the firmware. `time` returns the
+    /// Unix time in seconds, or `None` if it is not known yet. There are no time zones, the local time is
+    /// always UTC. As integers have 32 bits, `os.time` can only return times until 2038.
+    pub fn load_os(
+        &mut self,
+        clock: impl Fn() -> u64 + 'static,
+        time: impl Fn() -> Option<i64> + 'static,
+    ) {
+        self.enter(|ctx| {
+            crate::stdlib::load_os(ctx, clock, time);
         })
     }
 

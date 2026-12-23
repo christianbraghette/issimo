@@ -5,10 +5,12 @@ use issimo_gc::{metrics::MemoryError, Collect, Mutation};
 use crate::{
     async_callback::{AsyncSequence, Locals},
     async_sequence,
+    bytecode::Bytecode,
     error::ErrorMessage,
     fuel::count_fuel,
     meta_ops::{self, concat_separated, ConcatMetaResult, MetaOperatorError, MetaResult},
     table::RawTable,
+    thread::string_error,
     BoxSequence, Callback, CallbackReturn, Closure, Context, Error, Execution, Function, Integer,
     IntoValue, MetaMethod, Sequence, SequencePoll, SequenceReturn, Stack, StashedError,
     StashedFunction, StashedTable, StashedValue, Table, TypeError, Value,
@@ -66,9 +68,44 @@ pub fn load_table<'gc>(ctx: Context<'gc>) {
         "concat",
         Callback::from_fn_with(&ctx, unpack, move |unpack, ctx, _exec, mut stack| {
             let sep = stack.remove(1).unwrap_or_default();
+            // Like `checktab` of PUC-Rio Lua.
+            let list = stack.get(0);
+            let can_index = |m: Table<'gc>| {
+                !m.get_raw(MetaMethod::Index.name().into_value(ctx)).is_nil()
+                    && !m.get_raw(MetaMethod::Len.name().into_value(ctx)).is_nil()
+            };
+            if !matches!(list, Value::Table(_))
+                && !meta_ops::metatable(ctx, list).is_some_and(can_index)
+            {
+                return Err(TypeError::new("table", list.type_name())
+                    .with_argument(1)
+                    .into());
+            }
+            let start = match stack.get(1) {
+                Value::Nil => 1,
+                value => value.to_integer().unwrap_or(1),
+            };
 
-            let then_impl = Callback::from_fn_with(&ctx, sep, |sep, ctx, _, mut stack| {
+            let then_impl = Callback::from_fn_with(&ctx, sep, move |sep, ctx, exec, mut stack| {
                 let values = &stack[..];
+                // Values that are not strings or numbers need a `__concat` metamethod.
+                let has_concat = |value: Value<'gc>| {
+                    meta_ops::metatable(ctx, value).is_some_and(|m| {
+                        !m.get_raw(MetaMethod::Concat.name().into_value(ctx))
+                            .is_nil()
+                    })
+                };
+                if let Some(i) = values
+                    .iter()
+                    .position(|&v| !v.is_implicit_string() && !has_concat(v))
+                {
+                    let index = start.wrapping_add(i as Integer);
+                    let message = string_error(
+                        ctx,
+                        format_args!("invalid value (at index {index}) in table for 'concat'"),
+                    );
+                    return Err(exec.error_with_position(ctx, message.to_value(ctx), 1));
+                }
                 let result = match concat_separated(ctx, values, *sep) {
                     Err(MetaOperatorError::OutOfMemory(_)) => return Ok(CallbackReturn::Retry),
                     result => result?,
@@ -90,6 +127,10 @@ pub fn load_table<'gc>(ctx: Context<'gc>) {
             struct CallSequence<'gc>(Function<'gc>);
 
             impl<'gc> Sequence<'gc> for CallSequence<'gc> {
+                fn message_handler(self: Pin<&mut Self>) -> crate::MessageHandler<'gc> {
+                    crate::MessageHandler::Propagate
+                }
+
                 fn poll(
                     self: Pin<&mut Self>,
                     _ctx: Context<'gc>,
@@ -113,14 +154,70 @@ pub fn load_table<'gc>(ctx: Context<'gc>) {
     table.set_field(ctx, "insert", Callback::from_fn(&ctx, table_insert_impl));
 
     // These are created with `issimo-luac` (there is a test that checks it), so that the compiler is not
-    // needed to load them.
-    let func = Closure::load_bytecode(ctx, crate::include_bytecode!("table/sort.luac")).unwrap();
+    // needed to load them. They have their own environment, so that they work like functions in C: changing
+    // a global variable does not affect them, and the base library does not have to be loaded.
+    let env = lua_environment(ctx);
+    let sort = crate::include_bytecode!("table/sort.luac");
+    let func = Closure::from_bytecode(ctx, || Bytecode::verify(sort), env).unwrap();
     table.set_field(ctx, "sort", func);
 
-    let func = Closure::load_bytecode(ctx, crate::include_bytecode!("table/move.luac")).unwrap();
+    let move_ = crate::include_bytecode!("table/move.luac");
+    let func = Closure::from_bytecode(ctx, || Bytecode::verify(move_), env).unwrap();
     table.set_field(ctx, "move", func);
 
     ctx.set_global("table", table);
+}
+
+/// The functions that `sort.lua` and `move.lua` use.
+fn lua_environment<'gc>(ctx: Context<'gc>) -> Table<'gc> {
+    let env = Table::new(&ctx);
+    env.set_field(
+        ctx,
+        "error",
+        Callback::from_fn(&ctx, |ctx, exec, mut stack| {
+            let (error, level): (Value, Integer) = stack.consume(ctx)?;
+            Err(exec.error_with_position(ctx, error, level as usize))
+        }),
+    );
+    env.set_field(
+        ctx,
+        "type",
+        Callback::from_fn(&ctx, |ctx, _, mut stack| {
+            stack.replace(ctx, stack.get(0).type_name());
+            Ok(CallbackReturn::Return)
+        }),
+    );
+    env.set_field(
+        ctx,
+        "tonumber",
+        Callback::from_fn(&ctx, |ctx, _, mut stack| {
+            stack.replace(ctx, stack.get(0).to_numeric().unwrap_or(Value::Nil));
+            Ok(CallbackReturn::Return)
+        }),
+    );
+    // Like `checktab` of PUC-Rio Lua: other values can be used if they have the metamethods of a table.
+    env.set_field(
+        ctx,
+        "is_table",
+        Callback::from_fn(&ctx, |ctx, _, mut stack| {
+            let metatable = match stack.get(0) {
+                Value::Table(_) => {
+                    stack.replace(ctx, true);
+                    return Ok(CallbackReturn::Return);
+                }
+                Value::UserData(u) => u.metatable(),
+                _ => None,
+            };
+            let has = |method: MetaMethod| {
+                metatable.is_some_and(|m| !m.get_raw(method.name().into_value(ctx)).is_nil())
+            };
+            let is_table =
+                has(MetaMethod::Index) && has(MetaMethod::NewIndex) && has(MetaMethod::Len);
+            stack.replace(ctx, is_table);
+            Ok(CallbackReturn::Return)
+        }),
+    );
+    env
 }
 
 fn prep_metaop_call<'gc, const N: usize>(
@@ -483,6 +580,10 @@ enum Pack<'gc> {
 }
 
 impl<'gc> Sequence<'gc> for Pack<'gc> {
+    fn message_handler(self: Pin<&mut Self>) -> crate::MessageHandler<'gc> {
+        crate::MessageHandler::Propagate
+    }
+
     fn poll(
         mut self: Pin<&mut Self>,
         ctx: Context<'gc>,
@@ -603,6 +704,10 @@ enum Unpack<'gc> {
 }
 
 impl<'gc> Sequence<'gc> for Unpack<'gc> {
+    fn message_handler(self: Pin<&mut Self>) -> crate::MessageHandler<'gc> {
+        crate::MessageHandler::Propagate
+    }
+
     fn poll(
         mut self: Pin<&mut Self>,
         ctx: Context<'gc>,

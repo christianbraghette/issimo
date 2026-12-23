@@ -120,12 +120,18 @@ pub fn load_coroutine<'gc>(ctx: Context<'gc>) {
         Callback::from_fn(&ctx, |ctx, _, mut stack| {
             let thread: Thread = stack.consume(ctx)?;
             match thread.mode() {
+                // Its variables are closed by the coroutine that has called `coroutine.close`.
+                _ if thread.is_closing() => {
+                    Err(ErrorMessage("cannot close a running coroutine").into())
+                }
                 ThreadMode::Stopped | ThreadMode::Suspended => {
+                    thread.set_closing(&ctx);
                     Ok(CallbackReturn::Sequence(BoxSequence::new(
                         &ctx,
                         CloseThread {
+                            // Like in PUC-Rio Lua, a coroutine that has failed returns its error once.
+                            error: thread.take_error(&ctx),
                             thread,
-                            error: None,
                         },
                     )))
                 }

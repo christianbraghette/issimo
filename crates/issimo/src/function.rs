@@ -46,6 +46,10 @@ impl<'gc> Function<'gc> {
         where
             I: AsRef<[Function<'gc>]> + Collect,
         {
+            fn message_handler(self: Pin<&mut Self>) -> crate::MessageHandler<'gc> {
+                crate::MessageHandler::Propagate
+            }
+
             fn poll(
                 self: Pin<&mut Self>,
                 _: Context<'gc>,

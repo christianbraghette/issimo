@@ -87,6 +87,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "issimo-examples"
+version = "0.1.0"
+dependencies = [
+ "critical-section",
+ "issimo",
+ "issimo-luac",
+]
+
+[[package]]
 name = "issimo-gc"
 version = "0.1.0"
 dependencies = [

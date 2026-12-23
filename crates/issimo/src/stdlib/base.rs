@@ -9,8 +9,8 @@ use crate::{
     table::NextValue,
     thread::string_error,
     BoxSequence, Callback, CallbackReturn, Context, Error, Execution, FromValue, Function, Integer,
-    IntoValue, MetaMethod, Number, Sequence, SequencePoll, Stack, String, Table, TypeError, Value,
-    Variadic,
+    IntoValue, MessageHandler, MetaMethod, Number, Sequence, SequencePoll, Stack, String, Table,
+    TypeError, Value, Variadic,
 };
 
 pub fn load_base<'gc>(ctx: Context<'gc>) {
@@ -107,13 +107,14 @@ pub fn load_base<'gc>(ctx: Context<'gc>) {
 
     ctx.set_global(
         "assert",
-        Callback::from_fn(&ctx, |ctx, _, stack| {
+        Callback::from_fn(&ctx, |_, _, stack| {
             if stack.is_empty() {
                 Err(TypeError::invalid_argument(1, "value expected").into())
             } else if stack.get(0).to_bool() {
                 Ok(CallbackReturn::Return)
             } else if stack.len() == 1 {
-                Err("assertion failed!".into_value(ctx).into())
+                // With the position, like `luaL_error`.
+                Err(ErrorMessage("assertion failed!").into())
             } else {
                 Err(stack.get(1).into())
             }
@@ -362,6 +363,10 @@ pub fn load_base<'gc>(ctx: Context<'gc>) {
                 struct PairsReturn;
 
                 impl<'gc> Sequence<'gc> for PairsReturn {
+                    fn message_handler(self: Pin<&mut Self>) -> crate::MessageHandler<'gc> {
+                        crate::MessageHandler::Propagate
+                    }
+
                     fn poll(
                         self: Pin<&mut Self>,
                         _ctx: Context<'gc>,
@@ -410,6 +415,10 @@ pub fn load_base<'gc>(ctx: Context<'gc>) {
                 struct INext(Integer);
 
                 impl<'gc> Sequence<'gc> for INext {
+                    fn message_handler(self: Pin<&mut Self>) -> crate::MessageHandler<'gc> {
+                        crate::MessageHandler::Propagate
+                    }
+
                     fn poll(
                         self: Pin<&mut Self>,
                         _ctx: Context<'gc>,
@@ -507,6 +516,10 @@ pub(crate) fn load_collectgarbage<'gc>(ctx: Context<'gc>) {
 struct CheckString;
 
 impl<'gc> Sequence<'gc> for CheckString {
+    fn message_handler(self: Pin<&mut Self>) -> crate::MessageHandler<'gc> {
+        crate::MessageHandler::Propagate
+    }
+
     fn poll(
         self: Pin<&mut Self>,
         _ctx: Context<'gc>,
@@ -521,7 +534,10 @@ impl<'gc> Sequence<'gc> for CheckString {
     }
 }
 
-/// The frame below the function that is called by `xpcall`, and then below the message handler.
+/// The frame below the function that is called by `xpcall`.
+///
+/// The message handler is called by the executor on top of the frame that has raised the error, before
+/// it is unwound. When the function can't be called at all, this sequence calls the handler itself.
 #[derive(Collect)]
 #[collect(no_drop)]
 struct XPCall<'gc> {
@@ -541,22 +557,23 @@ impl<'gc> Sequence<'gc> for XPCall<'gc> {
     }
 
     fn error(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         ctx: Context<'gc>,
         _exec: Execution<'gc, '_>,
         error: Error<'gc>,
         mut stack: Stack<'gc, '_>,
     ) -> Result<SequencePoll<'gc>, Error<'gc>> {
+        // This is the result of the handler, or an error of the handler itself.
+        stack.replace(ctx, (false, error));
+        Ok(SequencePoll::Return)
+    }
+
+    fn message_handler(self: Pin<&mut Self>) -> MessageHandler<'gc> {
         if self.is_handling {
-            stack.replace(ctx, (false, error));
-            return Ok(SequencePoll::Return);
+            MessageHandler::None
+        } else {
+            MessageHandler::Call(self.handler)
         }
-        self.is_handling = true;
-        stack.replace(ctx, error);
-        Ok(SequencePoll::Call {
-            function: self.handler,
-            bottom: 0,
-        })
     }
 }
 

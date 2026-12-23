@@ -1,0 +1,6 @@
+local start = os.clock()
+print(os.date("!%Y-%m-%d %H:%M:%S"))
+local t = os.date("*t")
+print("day of the year", t.yday)
+print("tomorrow", os.time({ year = t.year, month = t.month, day = t.day + 1, hour = 0 }))
+print("elapsed", os.clock() - start)

@@ -3,7 +3,6 @@ use core::{
     cell::RefMut,
     hash::{Hash, Hasher},
     mem,
-    pin::Pin,
 };
 
 use allocator_api2::vec;
@@ -22,11 +21,13 @@ use crate::{
     table::TableError,
     types::{ConstantIndex16, RegisterIndex, VarCount},
     BoxSequence, Callback, CallbackReturn, Closure, Context, Error, Execution, Executor,
-    FromMultiValue, Fuel, Function, IntoMultiValue, IntoValue, Sequence, SequencePoll, Stack,
-    Value,
+    FromMultiValue, Fuel, Function, IntoMultiValue, IntoValue, MessageHandler, Stack, Value,
 };
 
-use super::{debug::string_error, VMError};
+use super::{
+    debug::{string_error, Traceback},
+    VMError,
+};
 
 /// The current state of a [`Thread`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,22 +68,6 @@ pub type ThreadInner<'gc> = RefLock<ThreadState<'gc>>;
 #[collect(no_drop)]
 pub struct Thread<'gc>(Gc<'gc, RefLock<ThreadState<'gc>>>);
 
-/// Continues to unwind an error after calling a `__close` metamethod, which may also replace the error.
-#[derive(Collect)]
-#[collect(no_drop)]
-pub(super) struct CloseWithError<'gc>(pub(super) Option<Error<'gc>>);
-
-impl<'gc> Sequence<'gc> for CloseWithError<'gc> {
-    fn poll(
-        mut self: Pin<&mut Self>,
-        _ctx: Context<'gc>,
-        _exec: Execution<'gc, '_>,
-        _stack: Stack<'gc, '_>,
-    ) -> Result<SequencePoll<'gc>, Error<'gc>> {
-        Err(self.0.take().expect("sequence has already finished"))
-    }
-}
-
 impl<'gc> PartialEq for Thread<'gc> {
     fn eq(&self, other: &Thread<'gc>) -> bool {
         Gc::ptr_eq(self.0, other.0)
@@ -106,6 +91,10 @@ impl<'gc> Thread<'gc> {
                 stack: vec::Vec::new_in(MetricsAlloc::new(&ctx)),
                 open_upvalues: vec::Vec::new_in(MetricsAlloc::new(&ctx)),
                 to_close: vec::Vec::new_in(MetricsAlloc::new(&ctx)),
+                is_error_handled: false,
+                is_callback_error: false,
+                error: None,
+                is_closing: false,
             }),
         );
         ctx.finalizers().register_thread(&ctx, p);
@@ -134,6 +123,23 @@ impl<'gc> Thread<'gc> {
         }
     }
 
+    /// The functions that are running in this thread, like `debug.traceback` shows them.
+    ///
+    /// Level 0 is the function at the top, which for a suspended coroutine is `coroutine.yield`. The levels
+    /// below the given one are not shown. Returns an error if the thread is running, use
+    /// [`Execution::traceback`] for the current one.
+    pub fn traceback(
+        self,
+        ctx: Context<'gc>,
+        level: usize,
+    ) -> Result<Traceback<'gc, 'gc>, BadThreadMode> {
+        let state = self.0.try_borrow().map_err(|_| BadThreadMode {
+            found: ThreadMode::Running,
+            expected: None,
+        })?;
+        Ok(Traceback::of_thread(ctx, state, level))
+    }
+
     /// If this thread is `Stopped`, start a new function with the given arguments.
     pub fn start(
         self,
@@ -143,6 +149,7 @@ impl<'gc> Thread<'gc> {
     ) -> Result<(), BadThreadMode> {
         let mut state = self.check_mode(&ctx, ThreadMode::Stopped)?;
         assert!(state.stack.is_empty());
+        state.error = None;
         state.stack.extend(args.into_multi_value(ctx));
         state.push_call(0, function);
         Ok(())
@@ -216,6 +223,22 @@ impl<'gc> Thread<'gc> {
         ));
         state.frames.push(Frame::Error(error));
         Ok(())
+    }
+
+    /// The error that has stopped this thread, which is removed by this.
+    pub(crate) fn take_error(self, mc: &Mutation<'gc>) -> Option<Error<'gc>> {
+        self.0.try_borrow_mut(mc).ok()?.error.take()
+    }
+
+    /// Whether `coroutine.close` is closing the variables of this thread.
+    pub(crate) fn is_closing(self) -> bool {
+        self.0.try_borrow().is_ok_and(|state| state.is_closing)
+    }
+
+    pub(crate) fn set_closing(self, mc: &Mutation<'gc>) {
+        if let Ok(mut state) = self.0.try_borrow_mut(mc) {
+            state.is_closing = true;
+        }
     }
 
     /// Take the next variable that has to be closed before resetting a suspended thread, beginning with the
@@ -354,6 +377,8 @@ pub(super) enum Frame<'gc> {
         closure: Closure<'gc>,
         base: usize,
         is_variable: bool,
+        /// This function has replaced its caller with a tail call.
+        is_tail_call: bool,
         pc: usize,
         stack_size: usize,
         expected_return: Option<LuaReturn>,
@@ -384,6 +409,13 @@ pub(super) enum Frame<'gc> {
     Result { bottom: usize },
     /// An error is currently unwinding. Must be the top frame of the stack.
     Error(Error<'gc>),
+    /// A message handler is running for an error, before it has been unwound. Its first return value
+    /// is raised as the error, starting at the frame below this one. `in_callback` is true if the error
+    /// has been raised by a Rust function that was called by the Lua frame below.
+    Handler { bottom: usize, in_callback: bool },
+    /// A `__close` metamethod is running while an error is unwound. When it returns, the error continues
+    /// below this frame. An error of the metamethod replaces it.
+    Close { bottom: usize, error: Error<'gc> },
 }
 
 #[derive(Debug, Collect)]
@@ -394,6 +426,14 @@ pub struct ThreadState<'gc> {
     pub(super) open_upvalues: vec::Vec<UpValue<'gc>, MetricsAlloc<'gc>>,
     /// Stack indexes of all variables that have to be closed when they go out of scope, in ascending order.
     pub(super) to_close: vec::Vec<usize, MetricsAlloc<'gc>>,
+    /// The `Error` frame at the top has already been given to a message handler, or it was not necessary.
+    pub(super) is_error_handled: bool,
+    /// The `Error` frame at the top has just been raised by a Rust function.
+    pub(super) is_callback_error: bool,
+    /// The error that has stopped this thread, for `coroutine.close`.
+    error: Option<Error<'gc>>,
+    /// `coroutine.close` is closing the variables of this thread.
+    is_closing: bool,
 }
 
 impl<'gc> ThreadState<'gc> {
@@ -404,9 +444,11 @@ impl<'gc> ThreadState<'gc> {
                 ThreadMode::Stopped
             }
             Some(frame) => match frame {
-                Frame::Lua { .. } | Frame::Callback { .. } | Frame::Sequence { .. } => {
-                    ThreadMode::Normal
-                }
+                Frame::Lua { .. }
+                | Frame::Callback { .. }
+                | Frame::Sequence { .. }
+                | Frame::Handler { .. }
+                | Frame::Close { .. } => ThreadMode::Normal,
                 Frame::Start(_) | Frame::Yielded => ThreadMode::Suspended,
                 Frame::WaitThread => ThreadMode::Waiting,
                 Frame::Result { .. } => ThreadMode::Result,
@@ -521,6 +563,7 @@ impl<'gc> ThreadState<'gc> {
             Err(err) => {
                 self.frames
                     .push(Frame::Error(string_error(ctx, format_args!("{err}"))));
+                self.is_error_handled = false;
                 return;
             }
         };
@@ -531,12 +574,92 @@ impl<'gc> ThreadState<'gc> {
         let top = self.stack.len();
         self.stack
             .extend_from_slice(&[value, err.clone().into_value(ctx)]);
-        self.frames.push(Frame::Sequence {
+        self.push_reserved_frame(Frame::Close {
             bottom: top,
-            sequence: BoxSequence::new(&ctx, CloseWithError(Some(err))),
-            pending_error: None,
+            error: err,
         });
         self.push_call(top, function);
+    }
+
+    /// The message handler for the error that has just been raised, if it has not been called yet.
+    pub(super) fn take_message_handler(&mut self, error: &Error<'gc>) -> Option<Function<'gc>> {
+        if mem::replace(&mut self.is_error_handled, true) || error.is_out_of_memory() {
+            return None;
+        }
+        for frame in self.frames.iter_mut().rev() {
+            match frame {
+                Frame::Lua { .. } | Frame::Close { .. } => {}
+                Frame::Sequence { sequence, .. } => match sequence.message_handler() {
+                    MessageHandler::None => return None,
+                    MessageHandler::Propagate => {}
+                    MessageHandler::Call(handler) => return Some(handler),
+                },
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Call a message handler on top of the frames that have raised the error.
+    pub(super) fn call_message_handler(
+        &mut self,
+        ctx: Context<'gc>,
+        handler: Function<'gc>,
+        error: Error<'gc>,
+        in_callback: bool,
+    ) {
+        if self.reserve_call(&ctx, handler, 1).is_err() {
+            self.frames.push(Frame::Error(ctx.memory_error()));
+            return;
+        }
+        let bottom = self.stack.len();
+        self.push_reserved_frame(Frame::Handler {
+            bottom,
+            in_callback,
+        });
+        self.stack.push(error.to_value(ctx));
+        self.push_call(bottom, handler);
+        self.is_error_handled = false;
+    }
+
+    /// Unwind the frame below the `Error` frame, which has already been removed.
+    pub(super) fn unwind_frame(&mut self, ctx: Context<'gc>, fuel: &mut Fuel, error: Error<'gc>) {
+        match self
+            .frames
+            .pop()
+            .expect("normal thread must have frame above error")
+        {
+            frame @ Frame::Lua { .. } => {
+                self.unwind_lua_frame(ctx, frame, error);
+            }
+            Frame::Sequence {
+                bottom,
+                sequence,
+                pending_error,
+            } => {
+                assert!(pending_error.is_none());
+                if error.is_out_of_memory() {
+                    // This sequence may handle the error and continue. Everything used by the failed
+                    // function has just been released, so now is the best time to collect garbage.
+                    ctx.metrics().out_of_memory();
+                    fuel.interrupt();
+                }
+                self.frames.push(Frame::Sequence {
+                    bottom,
+                    sequence,
+                    pending_error: Some(error),
+                });
+                self.is_error_handled = false;
+            }
+            // The message handler or a `__close` metamethod has failed. Its error replaces the original
+            // one. The handler has already been called for it, or must not be called again.
+            Frame::Handler { bottom, .. } | Frame::Close { bottom, .. } => {
+                self.stack.truncate(bottom);
+                self.frames.push(Frame::Error(error));
+                self.is_error_handled = true;
+            }
+            _ => panic!("tried to wind through improper frame"),
+        }
     }
 
     /// Release most of the unused memory. Stacks never shrink by themselves.
@@ -590,6 +713,7 @@ impl<'gc> ThreadState<'gc> {
                     closure,
                     base,
                     is_variable: false,
+                    is_tail_call: false,
                     pc: 0,
                     stack_size,
                     expected_return: None,
@@ -620,8 +744,32 @@ impl<'gc> ThreadState<'gc> {
             bottom = frame_bottom;
         }
 
+        if let Some(Frame::Close { .. }) = self.frames.last() {
+            let Some(Frame::Close {
+                bottom: close_bottom,
+                error,
+            }) = self.frames.pop()
+            else {
+                unreachable!()
+            };
+            self.stack.truncate(close_bottom);
+            self.frames.push(Frame::Error(error));
+            self.is_error_handled = true;
+            return;
+        }
+
         match self.frames.last_mut() {
             Some(Frame::Sequence { .. }) => {}
+            Some(&mut Frame::Handler {
+                bottom: handler_bottom,
+                ..
+            }) => {
+                let error = self.stack.get(bottom).copied().unwrap_or_default();
+                self.stack.truncate(handler_bottom);
+                self.frames.pop();
+                self.frames.push(Frame::Error(Error::from_value(error)));
+                self.is_error_handled = true;
+            }
             Some(Frame::Lua {
                 expected_return,
                 is_variable,
@@ -683,6 +831,8 @@ impl<'gc> ThreadState<'gc> {
                 assert!(self.stack.is_empty());
                 assert!(self.frames.is_empty());
                 assert!(self.open_upvalues.is_empty());
+                self.is_error_handled = false;
+                self.error = Some(err.clone());
                 Err(err)
             }
             _ => panic!("no results available to take"),
@@ -736,6 +886,10 @@ impl<'gc> ThreadState<'gc> {
         self.stack.clear();
         self.frames.clear();
         self.to_close.clear();
+        self.is_error_handled = false;
+        self.is_callback_error = false;
+        self.error = None;
+        self.is_closing = false;
     }
 
     /// Remove the last variable that has to be closed, if it is at or after the given stack index.
@@ -1257,6 +1411,7 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
             closure,
             base: bottom,
             is_variable: false,
+            is_tail_call: false,
             pc: 0,
             stack_size,
             expected_return: None,
@@ -1492,6 +1647,9 @@ impl<'gc, 'a> LuaFrame<'gc, 'a> {
         self.state.stack.truncate(bottom + arg_count);
 
         self.state.push_call(bottom, call);
+        if let Some(Frame::Lua { is_tail_call, .. }) = self.state.frames.last_mut() {
+            *is_tail_call = true;
+        }
 
         Ok(())
     }

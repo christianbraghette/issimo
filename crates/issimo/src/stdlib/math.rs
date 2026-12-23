@@ -4,7 +4,9 @@ use core::cell::RefCell;
 use issimo_gc::Mutation;
 
 use crate::{
-    async_sequence, meta_ops,
+    async_sequence,
+    error::ErrorMessage,
+    meta_ops,
     num::{self, Rng, Unsigned},
     Callback, CallbackReturn, Context, FromMultiValue, Integer, IntoMultiValue, IntoValue, Number,
     SequenceReturn, Table, TypeError, Value,
@@ -109,7 +111,7 @@ pub fn load_cmp<'gc>(ctx: Context<'gc>, math: Table<'gc>) {
         "max",
         Callback::from_fn(&ctx, |ctx, _, stack| {
             if stack.is_empty() {
-                return Err(TypeError::invalid_argument(1, "number expected, got no value").into());
+                return Err(TypeError::invalid_argument(1, "value expected").into());
             }
             let s = async_sequence(&ctx, |locals, mut seq| {
                 let mut max = locals.stash(&ctx, stack.get(0));
@@ -158,7 +160,7 @@ pub fn load_cmp<'gc>(ctx: Context<'gc>, math: Table<'gc>) {
         "min",
         Callback::from_fn(&ctx, |ctx, _, stack| {
             if stack.is_empty() {
-                return Err(TypeError::invalid_argument(1, "number expected, got no value").into());
+                return Err(TypeError::invalid_argument(1, "value expected").into());
             }
             let s = async_sequence(&ctx, |locals, mut seq| {
                 let mut min = locals.stash(&ctx, stack.get(0));
@@ -327,56 +329,54 @@ pub fn load_trig<'gc>(ctx: Context<'gc>, math: Table<'gc>) {
 /// The initial sequence of `math.random` is always the same, unless `math.randomseed` is called with a
 /// seed coming (for example) from a hardware RNG.
 pub fn load_random<'gc>(ctx: Context<'gc>, math: Table<'gc>) {
-    let seeded_rng = Rc::new(RefCell::new(Rng::from_seed(0x9d2c_5680, 0xefc6_0000)));
+    let seeded_rng = Rc::new(RefCell::new(Rng::from_seed(0, 0)));
 
     let rng = Rc::clone(&seeded_rng);
     math.set_field(
         ctx,
         "random",
-        callback(
-            INVALID_INTERVAL,
-            &ctx,
-            move |_, (a, b): (Option<Integer>, Option<Integer>)| -> Option<Value> {
-                let mut rng = rng.borrow_mut();
-                let (low, high) = match (a, b) {
-                    (None, None) => return Some(rng.next_number().into()),
-                    (Some(0), None) => return Some((rng.next_u32() as Integer).into()),
-                    (Some(high), None) => (1, high),
-                    (Some(low), Some(high)) => (low, high),
-                    (None, Some(_)) => return None,
-                };
-                (low <= high).then(|| rng.next_in_range(low, high).into())
-            },
-        ),
+        Callback::from_fn(&ctx, move |ctx, _, mut stack| {
+            let mut rng = rng.borrow_mut();
+            let (low, high) = match stack.len() {
+                0 => {
+                    stack.replace(ctx, rng.next_number());
+                    return Ok(CallbackReturn::Return);
+                }
+                1 => match stack.consume::<Integer>(ctx)? {
+                    0 => {
+                        stack.replace(ctx, rng.next_u32() as Integer);
+                        return Ok(CallbackReturn::Return);
+                    }
+                    high => (1, high),
+                },
+                2 => stack.consume::<(Integer, Integer)>(ctx)?,
+                _ => return Err(ErrorMessage("wrong number of arguments").into()),
+            };
+            // Like in PUC-Rio Lua, the generator advances also if there is an error.
+            let value = rng.next_u64();
+            if low > high {
+                return Err(INVALID_INTERVAL.into());
+            }
+            stack.replace(ctx, rng.project(value, low, high));
+            Ok(CallbackReturn::Return)
+        }),
     );
 
     let rng = seeded_rng;
     math.set_field(
         ctx,
         "randomseed",
-        callback(
-            NOT_A_NUMBER,
-            &ctx,
-            move |_, (a, b): (Option<Value>, Option<Integer>)| {
-                // Floats are allowed as a seed, even if they can't be converted to an integer.
-                let seed = match a {
-                    None => None,
-                    Some(v) => Some(match v.to_integer() {
-                        Some(i) => i as u32,
-                        None => v.to_number()?.to_bits(),
-                    }),
-                };
-                let mut rng = rng.borrow_mut();
-                *rng = match (seed, b) {
-                    (Some(a), b) => Rng::from_seed(a, b.unwrap_or(0) as u32),
-                    (None, None) => {
-                        let (a, b) = (rng.next_u32(), rng.next_u32());
-                        Rng::from_seed(a, b)
-                    }
-                    (None, Some(_)) => return None,
-                };
-                Some(())
-            },
-        ),
+        Callback::from_fn(&ctx, move |ctx, _, mut stack| {
+            let mut rng = rng.borrow_mut();
+            let (a, b) = if stack.is_empty() {
+                (rng.next_u32(), rng.next_u32())
+            } else {
+                let (a, b): (Integer, Option<Integer>) = stack.consume(ctx)?;
+                (a as u32, b.unwrap_or(0) as u32)
+            };
+            *rng = Rng::from_seed(a, b);
+            stack.replace(ctx, (a as Integer, b as Integer));
+            Ok(CallbackReturn::Return)
+        }),
     );
 }

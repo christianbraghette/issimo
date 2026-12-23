@@ -73,6 +73,9 @@ fn run() -> Result<(), ExternError> {
 }
 ```
 
+All examples of this README are in [`examples`](examples) as programs that run on a computer, and
+[`examples/esp32`](examples/esp32) is a minimal firmware for the ESP32-S3.
+
 The firmware has to provide:
 
   * A global allocator.
@@ -168,6 +171,46 @@ LUA_INTERRUPT.resume();
 For full control, call `Executor::step` inside of `Lua::enter` with your own `Fuel`. It returns when the script
 has finished or the fuel is used up. `Fuel::with_interrupt` also works here.
 
+## Errors
+
+An error stops the script, and `Lua::execute` returns it. To also log where it has happened, run the script with
+`xpcall` and `debug.traceback`, which is called before the stack is unwound:
+
+```rust,ignore
+let executor = lua.try_enter(|ctx| {
+    let xpcall: Function = ctx.get_global("xpcall")?;
+    let debug: Table = ctx.get_global("debug")?;
+    let traceback: Function = debug.get(ctx, "traceback")?;
+    Ok(ctx.stash(Executor::start(ctx, xpcall, (ctx.fetch(&closure), traceback))))
+})?;
+let (ok, message): (bool, Option<String>) = lua.execute(&executor)?;
+```
+
+```text
+fail.lua:2: attempt to index a nil value (local 'sensor')
+stack traceback:
+	fail.lua:2: in upvalue 'read_sensor'
+	fail.lua:8: in local 'update'
+	fail.lua:11: in main chunk
+	[C]: in ?
+```
+
+Rust code can create the same text with `Execution::traceback` and `Thread::traceback`. Warnings of scripts, from
+`warn`, are given to the firmware after `Lua::load_warn`.
+
+## Time
+
+`Lua::load_os` adds `os.clock`, `os.time`, `os.date`, and `os.difftime`. The firmware provides the clocks:
+
+```rust,ignore
+lua.load_os(
+    || timer_micros(),           // microseconds since the start, for os.clock
+    || rtc_unix_time(),          // Unix time in seconds, or None if it is not known yet
+);
+```
+
+There are no time zones, the local time is always UTC. As integers have 32 bits, `os.time` only works until 2038.
+
 ## Modules
 
 Scripts can share code with `require`. Every module has a unique name, and the firmware decides where it is stored
@@ -213,7 +256,7 @@ globals in ways that the compiler can't see, so this does not replace a decision
 
 Several scripts can run in the same `Lua` instance, isolated from each other. Every `App` has its own global
 variables, stdlib, modules, registry, and memory limit. Apps share the heap and the garbage collector, so an app
-with the core stdlib needs about 5.6KB on an ESP32, instead of a separate `Lua` instance with its own heap:
+with the core stdlib needs about 5.7KB on an ESP32, instead of a separate `Lua` instance with its own heap:
 
 ```rust,ignore
 let mut lua = Lua::empty();
@@ -342,9 +385,12 @@ depth.
 | [`crates/issimo-gc`](crates/issimo-gc)               | The garbage collector, a modified copy of gc-arena  |
 | [`crates/issimo-gc-derive`](crates/issimo-gc-derive) | The `Collect` derive macro of `issimo-gc`           |
 | [`crates/issimo-luac`](crates/issimo-luac)           | The command line compiler, and the one for `build.rs` |
+| [`examples`](examples)                               | The examples of this README, and a firmware for the ESP32-S3 |
 | [`tests/esp32`](tests/esp32)                         | Firmware that runs tests on an ESP32-S3 in QEMU     |
 
-Lua scripts in `crates/issimo/tests/scripts` are part of the tests, and have to run without any error.
+Lua scripts in `crates/issimo/tests/scripts` are part of the tests, and have to run without any error. So do the
+official tests of PUC-Rio Lua in [`crates/issimo/tests/lua-5.4.8-tests`](crates/issimo/tests/lua-5.4.8-tests), with
+the changes that are listed there.
 
 ```sh
 cargo test --workspace

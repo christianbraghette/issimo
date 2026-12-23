@@ -12,7 +12,7 @@ use core::{fmt, ops};
 use thiserror::Error;
 
 use super::{
-    lexer::{LexError, Lexer, Token},
+    lexer::{Lexer, Token, TokenError},
     StringInterner,
 };
 
@@ -346,7 +346,7 @@ pub enum ParseErrorKind {
     #[error("too many nested blocks, functions or expressions")]
     NestingLimit,
     #[error("{0}")]
-    LexError(#[from] LexError),
+    LexError(#[from] TokenError),
     #[error("unknown attribute '{0}'")]
     InvalidAttribute(String),
 }

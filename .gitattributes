@@ -1,1 +1,3 @@
 *.luac binary
+# The official tests of Lua check exact bytes, also of line breaks.
+crates/issimo/tests/lua-5.4.8-tests/*.lua -text

@@ -1,0 +1,31 @@
+[package]
+name = "issimo-esp32-example"
+description = "A minimal firmware for the ESP32-S3 that runs a Lua script from flash memory"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# Separate from the main workspace, because this needs the Xtensa toolchain.
+[workspace]
+
+[dependencies]
+# Without the compiler: the script is compiled by `build.rs`.
+issimo = { path = "../../crates/issimo" }
+# The versions have to match each other, and the toolchain.
+esp-alloc = { version = "=0.9.0", features = ["esp32s3"] }
+esp-bootloader-esp-idf = { version = "=0.4.0", features = ["esp32s3"] }
+esp-hal = { version = "=1.0.0", features = ["esp32s3", "unstable"] }
+esp-println = { version = "=0.16.1", features = ["esp32s3"] }
+# Not used directly, but newer versions need a newer toolchain.
+esp-rom-sys = { version = "=0.1.3", features = ["esp32s3"] }
+
+[build-dependencies]
+issimo-luac = { path = "../../crates/issimo-luac" }
+
+[profile.dev]
+opt-level = "s"
+
+[profile.release]
+opt-level = "s"
+lto = true

@@ -42,7 +42,7 @@ use super::{
 
 #[derive(Debug, Clone, Error)]
 pub enum CompileErrorKind {
-    #[error("insufficient available registers")]
+    #[error("function or expression needs too many registers")]
     Registers,
     #[error("too many upvalues")]
     UpValues,
@@ -1008,9 +1008,13 @@ impl<S: StringInterner> Compiler<S> {
         let val_len = assignment.values.len();
         assert!(val_len != 0);
 
+        /// The table and key of a field that is assigned, which have already been evaluated.
+        type Field<S> = (ExprDescriptor<S>, ExprDescriptor<S>);
+
         fn assign<'a, S: StringInterner>(
             this: &'a mut Compiler<S>,
             target: &AssignmentTarget<S::String>,
+            field: Option<Field<S::String>>,
             expr: ExprDescriptor<S::String>,
         ) -> Result<(), CompileErrorKind> {
             match target {
@@ -1039,25 +1043,75 @@ impl<S: StringInterner> Compiler<S> {
                         this.set_table(env, key, expr)?;
                     }
                 },
-
-                AssignmentTarget::Field(table, field) => {
-                    let table = this.suffixed_expression(table)?;
-                    let key = match field {
-                        FieldSuffix::Named(name) => {
-                            ExprDescriptor::Constant(Constant::String(name.clone()))
-                        }
-                        FieldSuffix::Indexed(idx) => this.expression(idx)?,
-                    };
+                AssignmentTarget::Field(..) => {
+                    let (table, key) = field.expect("field has not been evaluated");
                     this.set_table(table, key, expr)?;
                 }
             }
             Ok(())
         }
 
+        // Like in PUC-Rio Lua, the tables and keys of all fields are evaluated first, from left to right.
+        // Then the values are evaluated, and assigned from right to left. A table or key that may change
+        // in between is kept in a register, also if it is a variable that is assigned by this statement.
+        let mut assigned_locals = Vec::new();
+        let mut assigned_upvalues = Vec::new();
+        for target in &assignment.targets {
+            if let AssignmentTarget::Name(name) = target {
+                match self.find_variable(name.clone())? {
+                    VariableDescriptor::Local(reg, _) => assigned_locals.push(reg),
+                    VariableDescriptor::UpValue(upvalue, _) => assigned_upvalues.push(upvalue),
+                    VariableDescriptor::Global(_) => {}
+                }
+            }
+        }
+        let mut temporaries = Vec::new();
+        let mut keep = |this: &mut Self, expr: ExprDescriptor<S::String>| {
+            Ok(match expr {
+                ExprDescriptor::Constant(_) => expr,
+                ExprDescriptor::Variable(VariableDescriptor::Local(reg, _))
+                    if !assigned_locals.contains(&reg) =>
+                {
+                    expr
+                }
+                ExprDescriptor::Variable(VariableDescriptor::UpValue(upvalue, _))
+                    if !assigned_upvalues.contains(&upvalue) =>
+                {
+                    expr
+                }
+                expr => {
+                    let reg = this.expr_discharge(expr, ExprDestination::AllocateNew)?;
+                    temporaries.push(reg);
+                    ExprDescriptor::Variable(VariableDescriptor::Local(reg, LocalAttributes::NONE))
+                }
+            })
+        };
+        let mut fields = Vec::with_capacity(target_len);
+        for target in &assignment.targets {
+            fields.push(match target {
+                AssignmentTarget::Name(_) => None,
+                AssignmentTarget::Field(table, field) => {
+                    let table = self.suffixed_expression(table)?;
+                    let table = keep(self, table)?;
+                    let key = match field {
+                        FieldSuffix::Named(name) => {
+                            ExprDescriptor::Constant(Constant::String(name.clone()))
+                        }
+                        FieldSuffix::Indexed(idx) => {
+                            let key = self.expression(idx)?;
+                            keep(self, key)?
+                        }
+                    };
+                    Some((table, key))
+                }
+            });
+        }
+
         if target_len == 1 {
             if let Some(val) = assignment.values.first() {
                 let expr = self.expression(val)?;
-                assign(self, &assignment.targets[0], expr)?;
+                let field = fields.pop().unwrap();
+                assign(self, &assignment.targets[0], field, expr)?;
             }
 
             for i in 1..val_len {
@@ -1086,14 +1140,23 @@ impl<S: StringInterner> Compiler<S> {
                 }
             }
 
-            for (reg, target) in registers.into_iter().zip(&assignment.targets).rev() {
+            for (reg, (target, field)) in registers
+                .into_iter()
+                .zip(assignment.targets.iter().zip(fields))
+                .rev()
+            {
                 assign(
                     self,
                     target,
+                    field,
                     ExprDescriptor::Variable(VariableDescriptor::Local(reg, LocalAttributes::NONE)),
                 )?;
                 self.current_function.register_allocator.free(reg);
             }
+        }
+
+        for reg in temporaries.into_iter().rev() {
+            self.current_function.register_allocator.free(reg);
         }
 
         Ok(())

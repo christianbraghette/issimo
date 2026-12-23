@@ -99,6 +99,14 @@ struct Spec {
 
 /// Read what follows after a `%`.
 fn read_spec(format: &[u8]) -> Option<Spec> {
+    // Like in PUC-Rio Lua, this is an error even if the flags are repeated.
+    let span = format
+        .iter()
+        .take_while(|c| matches!(c, b'-' | b'+' | b' ' | b'#' | b'0'..=b'9' | b'.'))
+        .count();
+    if span >= 21 {
+        return None;
+    }
     let mut spec = Spec::default();
     let mut i = 0;
     loop {
@@ -138,8 +146,10 @@ fn read_spec(format: &[u8]) -> Option<Spec> {
     let has_number_flags = spec.plus || spec.space;
     let is_valid = match spec.conversion {
         b'd' | b'i' => !spec.alternate,
-        b'a' | b'A' | b'e' | b'E' | b'f' | b'F' | b'g' | b'G' => true,
+        // No `F`, like in PUC-Rio Lua.
+        b'a' | b'A' | b'e' | b'E' | b'f' | b'g' | b'G' => true,
         b'o' | b'x' | b'X' => !has_number_flags,
+        b'u' => !has_number_flags && !spec.alternate,
         b'c' | b'p' => {
             !has_number_flags && !spec.alternate && !spec.zero && spec.precision.is_none()
         }
@@ -162,6 +172,10 @@ struct Format {
 }
 
 impl<'gc> Sequence<'gc> for Format {
+    fn message_handler(self: Pin<&mut Self>) -> crate::MessageHandler<'gc> {
+        crate::MessageHandler::Propagate
+    }
+
     fn poll(
         mut self: Pin<&mut Self>,
         ctx: Context<'gc>,
@@ -281,13 +295,18 @@ fn invalid_conversion<'gc>(
     let end = format
         .iter()
         .position(|c| !matches!(c, b'-' | b'+' | b' ' | b'#' | b'0'..=b'9' | b'.'))
-        .map_or(format.len(), |i| i + 1)
-        .min(20);
-    let text = crate::string_utils::display_utf8_lossy(&format[..end]);
-    match string_error(
-        ctx,
-        format_args!("invalid conversion '%{text}' to 'format'"),
-    ) {
+        .map_or(format.len(), |i| i + 1);
+    // The same limit as in PUC-Rio Lua.
+    let message = if end >= 22 {
+        string_error(ctx, format_args!("invalid format (too long)"))
+    } else {
+        let text = crate::string_utils::display_utf8_lossy(&format[..end]);
+        string_error(
+            ctx,
+            format_args!("invalid conversion '%{text}' to 'format'"),
+        )
+    };
+    match message {
         Error::Lua(err) => exec.error_with_position(ctx, err.0, 1),
         err => err,
     }
@@ -296,7 +315,7 @@ fn invalid_conversion<'gc>(
 fn check_argument<'gc>(spec: Spec, value: Value<'gc>, argument: usize) -> Result<(), Error<'gc>> {
     let index = argument_index(argument);
     match spec.conversion {
-        b'd' | b'i' | b'o' | b'x' | b'X' | b'c' => {
+        b'd' | b'i' | b'u' | b'o' | b'x' | b'X' | b'c' => {
             if value.to_integer().is_none() {
                 return Err(if value.to_number().is_some() {
                     TypeError::invalid_argument(index, "number has no integer representation")
@@ -390,9 +409,10 @@ fn write_item(output: &mut impl Output, spec: Spec, value: Value<'_>) {
             };
             write_number(output, spec, sign(spec, n < 0), b"", digits, true);
         }
-        b'o' | b'x' | b'X' => {
+        b'u' | b'o' | b'x' | b'X' => {
             let n = value.to_integer().unwrap_or(0) as Unsigned;
             let _ = match spec.conversion {
+                b'u' => write!(writer, "{n}"),
                 b'o' => write!(writer, "{n:o}"),
                 b'x' => write!(writer, "{n:x}"),
                 _ => write!(writer, "{n:X}"),
@@ -406,6 +426,7 @@ fn write_item(output: &mut impl Output, spec: Spec, value: Value<'_>) {
             };
             let prefix: &[u8] = match spec.conversion {
                 _ if !spec.alternate || n == 0 => b"",
+                b'u' => b"",
                 b'o' => b"0",
                 b'x' => b"0x",
                 _ => b"0X",

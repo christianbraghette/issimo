@@ -41,7 +41,9 @@ pub use self::{
     app::{App, AppScope},
     async_callback::{async_sequence, SequenceReturn},
     bytecode::BytecodeError,
-    callback::{BoxSequence, Callback, CallbackFn, CallbackReturn, Sequence, SequencePoll},
+    callback::{
+        BoxSequence, Callback, CallbackFn, CallbackReturn, MessageHandler, Sequence, SequencePoll,
+    },
     closure::{Closure, FunctionPrototype},
     constant::Constant,
     conversion::{FromMultiValue, FromValue, IntoMultiValue, IntoValue, Variadic},

@@ -11,6 +11,7 @@ use crate::meta_ops::{MetaCallError, MetaOperatorError};
 pub(crate) use self::debug::string_error;
 
 pub use self::{
+    debug::Traceback,
     executor::{
         BadExecutorMode, CurrentThread, Execution, Executor, ExecutorInner, ExecutorMode,
         UpperLuaFrame,

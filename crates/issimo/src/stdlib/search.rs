@@ -275,6 +275,10 @@ struct Search<'gc> {
 }
 
 impl<'gc> Sequence<'gc> for Search<'gc> {
+    fn message_handler(self: Pin<&mut Self>) -> crate::MessageHandler<'gc> {
+        crate::MessageHandler::Propagate
+    }
+
     fn poll(
         mut self: Pin<&mut Self>,
         ctx: Context<'gc>,
@@ -715,6 +719,10 @@ impl<'gc> From<Error<'gc>> for StepError<'gc> {
 }
 
 impl<'gc> Sequence<'gc> for Substitute<'gc> {
+    fn message_handler(self: Pin<&mut Self>) -> crate::MessageHandler<'gc> {
+        crate::MessageHandler::Propagate
+    }
+
     fn poll(
         mut self: Pin<&mut Self>,
         ctx: Context<'gc>,

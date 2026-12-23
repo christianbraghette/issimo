@@ -24,13 +24,22 @@ pub fn load_require<'gc>(
 
     let loaded = Table::new(&ctx);
     loaded.set_field(ctx, "_G", ctx.globals());
-    for name in ["coroutine", "math", "string", "table", "utf8"] {
+    for name in [
+        "coroutine",
+        "debug",
+        "math",
+        "os",
+        "string",
+        "table",
+        "utf8",
+    ] {
         if let library @ Value::Table(_) = ctx.get_global_value(name) {
             loaded.set_field(ctx, name, library);
         }
     }
     let package = Table::new(&ctx);
     package.set_field(ctx, "loaded", loaded);
+    loaded.set_field(ctx, "package", package);
     ctx.set_global("package", package);
 
     let loading = LoadingModules::default();

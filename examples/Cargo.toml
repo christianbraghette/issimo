@@ -1,0 +1,17 @@
+[package]
+name = "issimo-examples"
+description = "The examples of the README, which run on a computer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+# Like a firmware, without the compiler. The scripts are compiled by `build.rs`.
+issimo.workspace = true
+# Normally provided by the HAL of the firmware.
+critical-section = { workspace = true, features = ["std"] }
+
+[build-dependencies]
+issimo-luac = { path = "../crates/issimo-luac" }

@@ -116,6 +116,9 @@ local function sort(arr, lo, up, cmp, level)
 end
 
 local arr, cmp = ...
+if not is_table(arr) then
+    error("bad argument #1 to 'sort' (table expected, got " .. type(arr) .. ")", 2)
+end
 local len = #arr
 if len > 1 then
     if len >= 0x7fffffff then

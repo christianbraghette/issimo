@@ -174,6 +174,8 @@ pub enum MetaOperatorError {
     ModuloByZero,
     #[error("{0}")]
     IndexKeyError(InvalidTableKey),
+    #[error("'{}' chain too long; possible loop", .0.name())]
+    ChainTooLong(MetaMethod),
     #[error("string length overflow")]
     ConcatOverflow,
     #[error("not enough memory")]
@@ -275,13 +277,26 @@ pub(crate) fn is_closable<'gc>(ctx: Context<'gc>, v: Value<'gc>) -> bool {
 }
 
 /// The number of steps in a chain of `__index` or `__newindex` tables that are directly followed.
-/// Longer (or infinite) chains return control to the `Executor`.
+/// Longer chains return control to the `Executor`.
 const MAX_DIRECT_CHAIN: usize = 16;
+
+/// The longest chain of `__index` or `__newindex` tables, like `MAXTAGLOOP` of PUC-Rio Lua.
+const MAX_CHAIN: usize = 2000;
 
 pub fn index<'gc>(
     ctx: Context<'gc>,
+    table: Value<'gc>,
+    key: Value<'gc>,
+) -> Result<MetaResult<'gc, 2>, MetaOperatorError> {
+    index_chain(ctx, table, key, 0)
+}
+
+/// Like `index`, after following `chain` tables.
+fn index_chain<'gc>(
+    ctx: Context<'gc>,
     mut table: Value<'gc>,
     key: Value<'gc>,
+    chain: usize,
 ) -> Result<MetaResult<'gc, 2>, MetaOperatorError> {
     let mut steps = 0;
     let idx = loop {
@@ -316,6 +331,9 @@ pub fn index<'gc>(
         match idx {
             // Everything that is not a function is indexed itself, which may not be possible.
             Value::Function(_) => break idx,
+            _ if chain + steps >= MAX_CHAIN => {
+                return Err(MetaOperatorError::ChainTooLong(MetaMethod::Index));
+            }
             _ if steps < MAX_DIRECT_CHAIN => {
                 steps += 1;
                 table = idx;
@@ -351,12 +369,12 @@ pub fn index<'gc>(
             args: [table, key],
         },
         table => MetaCall {
-            function: Callback::from_fn(&ctx, |ctx, _, mut stack| {
+            function: Callback::from_fn_with(&ctx, chain + steps, |&chain, ctx, _, mut stack| {
                 let table = stack.get(0);
                 let key = stack.get(1);
                 stack.clear();
 
-                match index(ctx, table, key)? {
+                match index_chain(ctx, table, key, chain)? {
                     MetaResult::Value(v) => {
                         stack.push_back(v);
                         Ok(CallbackReturn::Return)
@@ -378,9 +396,20 @@ pub fn index<'gc>(
 
 pub fn new_index<'gc>(
     ctx: Context<'gc>,
+    table: Value<'gc>,
+    key: Value<'gc>,
+    value: Value<'gc>,
+) -> Result<Option<MetaCall<'gc, 3>>, MetaOperatorError> {
+    new_index_chain(ctx, table, key, value, 0)
+}
+
+/// Like `new_index`, after following `chain` tables.
+fn new_index_chain<'gc>(
+    ctx: Context<'gc>,
     mut table: Value<'gc>,
     key: Value<'gc>,
     value: Value<'gc>,
+    chain: usize,
 ) -> Result<Option<MetaCall<'gc, 3>>, MetaOperatorError> {
     let mut steps = 0;
     let idx = loop {
@@ -427,6 +456,9 @@ pub fn new_index<'gc>(
         match idx {
             // Everything that is not a function is indexed itself, which may not be possible.
             Value::Function(_) => break idx,
+            _ if chain + steps >= MAX_CHAIN => {
+                return Err(MetaOperatorError::ChainTooLong(MetaMethod::NewIndex));
+            }
             _ if steps < MAX_DIRECT_CHAIN => {
                 steps += 1;
                 table = idx;
@@ -441,10 +473,9 @@ pub fn new_index<'gc>(
             args: [table, key, value],
         },
         table => MetaCall {
-            function: Callback::from_fn(&ctx, |ctx, _, mut stack| {
-                // NOTE: Potential for indexing loop here, see note in __index.
+            function: Callback::from_fn_with(&ctx, chain + steps, |&chain, ctx, _, mut stack| {
                 let (table, key, value): (Value, Value, Value) = stack.consume(ctx)?;
-                if let Some(call) = new_index(ctx, table, key, value)? {
+                if let Some(call) = new_index_chain(ctx, table, key, value, chain)? {
                     stack.extend(call.args);
                     Ok(CallbackReturn::Call {
                         function: call.function,

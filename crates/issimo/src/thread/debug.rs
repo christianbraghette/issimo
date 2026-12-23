@@ -1,7 +1,7 @@
 //! Turns errors into the same messages that PUC-Rio Lua would create, with the position in the source code
 //! and the name of the variable that has caused them.
 
-use core::fmt;
+use core::{cell::Ref, fmt};
 
 use crate::{
     closure::UpValueState,
@@ -11,13 +11,16 @@ use crate::{
     string_utils::display_utf8_lossy,
     table::{InvalidTableKey, TableError},
     thread::BadThreadMode,
-    types::{LineNumber, RegisterIndex, UpValueIndex},
+    types::{FunctionRef, LineNumber, RegisterIndex, UpValueIndex},
     userdata::BadUserDataType,
     value::{ByteCounter, ByteWriter},
-    Closure, Context, Error, FunctionPrototype, Value,
+    Callback, Closure, Context, Error, FunctionPrototype, String, Table, Value,
 };
 
-use super::{thread::Frame, VMError};
+use super::{
+    thread::{Frame, LuaReturn, ThreadState},
+    VMError,
+};
 
 /// The source line of an opcode, or `None` if line numbers have been stripped.
 pub(super) fn line_number(proto: &FunctionPrototype<'_>, opcode: usize) -> Option<LineNumber> {
@@ -102,12 +105,21 @@ impl<'gc> Position<'gc> {
                 });
             }
             let setter = self.find_setter(reg, end)?;
-            let field = |kind, key| match key {
-                RCIndex::Constant(c) => Some(Name {
+            let field = |kind, key| {
+                let constant = match key {
+                    RCIndex::Constant(c) => c.0 as usize,
+                    // A function with many constants loads the key into a register first.
+                    RCIndex::Register(key) => {
+                        match self.operation(self.find_setter(key, setter)?)? {
+                            Operation::LoadConstant { constant, .. } => constant.0 as usize,
+                            _ => return None,
+                        }
+                    }
+                };
+                Some(Name {
                     kind,
-                    name: self.string_constant(c.0 as usize)?,
-                }),
-                RCIndex::Register(_) => None,
+                    name: self.string_constant(constant)?,
+                })
             };
             return match self.operation(setter)? {
                 Operation::Move { source, .. } if source.0 < reg.0 => {
@@ -373,6 +385,7 @@ pub(super) fn vm_error<'gc>(
 pub(super) fn callback_error<'gc>(
     ctx: Context<'gc>,
     caller: Option<&Frame<'gc>>,
+    callback: Option<Callback<'gc>>,
     err: Error<'gc>,
 ) -> Error<'gc> {
     let Error::Runtime(runtime) = &err else {
@@ -410,10 +423,17 @@ pub(super) fn callback_error<'gc>(
                     display_utf8_lossy(name.name)
                 ),
             ),
-            None => string_error(
-                ctx,
-                format_args!("{position}bad argument #{argument} to '?' ({type_error})"),
-            ),
+            // Like PUC-Rio Lua, find a function that has not been called by Lua code in the libraries.
+            None => match callback.and_then(|c| global_name(ctx, c)) {
+                Some(name) => string_error(
+                    ctx,
+                    format_args!("{position}bad argument #{argument} to '{name}' ({type_error})"),
+                ),
+                None => string_error(
+                    ctx,
+                    format_args!("{position}bad argument #{argument} to '?' ({type_error})"),
+                ),
+            },
         };
     }
 
@@ -436,6 +456,50 @@ pub(super) fn callback_error<'gc>(
         BadUserDataType
     );
     err
+}
+
+/// The name of a global function, or of a function in a library of the stdlib, like `table.sort`.
+fn global_name<'gc>(ctx: Context<'gc>, callback: Callback<'gc>) -> Option<impl fmt::Display + 'gc> {
+    struct GlobalName<'gc>(Option<&'static str>, String<'gc>);
+
+    impl<'gc> fmt::Display for GlobalName<'gc> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            if let Some(library) = self.0 {
+                write!(f, "{library}.")?;
+            }
+            write!(f, "{}", self.1.display_lossy())
+        }
+    }
+
+    let find = |table: Table<'gc>| {
+        table.iter().find_map(|(key, value)| match (key, value) {
+            (Value::String(name), Value::Function(crate::Function::Callback(c)))
+                if c == callback =>
+            {
+                Some(name)
+            }
+            _ => None,
+        })
+    };
+    if let Some(name) = find(ctx.globals()) {
+        return Some(GlobalName(None, name));
+    }
+    for library in [
+        "coroutine",
+        "debug",
+        "math",
+        "os",
+        "string",
+        "table",
+        "utf8",
+    ] {
+        if let Value::Table(table) = ctx.globals().get_value(ctx, library) {
+            if let Some(name) = find(table) {
+                return Some(GlobalName(Some(library), name));
+            }
+        }
+    }
+    None
 }
 
 /// Add the position of a Lua function to an error, if it is a string.
@@ -463,5 +527,239 @@ pub(super) fn add_position<'gc>(
             }
         }
         _ => Error::Lua(LuaError(err)),
+    }
+}
+
+/// The frames of a thread, in the order of the stack.
+enum Frames<'gc, 'a> {
+    Slice(&'a [Frame<'gc>]),
+    Thread(Ref<'a, ThreadState<'gc>>),
+}
+
+impl<'gc, 'a> Frames<'gc, 'a> {
+    fn get(&self) -> &[Frame<'gc>] {
+        match self {
+            Frames::Slice(frames) => frames,
+            Frames::Thread(state) => &state.frames,
+        }
+    }
+}
+
+/// The functions that are currently running in a thread, like `debug.traceback` of PUC-Rio Lua shows them.
+///
+/// The `Display` output starts with `stack traceback:`, followed by a line for every function. Lua functions
+/// have their position, Rust functions are shown as `[C]`. If there are more than 21 functions then only the
+/// first 10 and the last 11 are shown. Create it with [`Execution::traceback`](super::Execution::traceback) or
+/// [`Thread::traceback`](super::Thread::traceback).
+pub struct Traceback<'gc, 'a> {
+    ctx: Context<'gc>,
+    frames: Frames<'gc, 'a>,
+    /// A Rust function is running on top of the frames.
+    in_callback: bool,
+    /// The number of functions at the top that are not shown.
+    level: usize,
+}
+
+/// A function in a traceback.
+#[derive(Copy, Clone)]
+enum Level<'gc> {
+    Lua {
+        closure: Closure<'gc>,
+        pc: usize,
+        is_tail_call: bool,
+        name: Option<Name<'gc>>,
+    },
+    Rust {
+        name: Option<Name<'gc>>,
+    },
+}
+
+impl<'gc, 'a> Traceback<'gc, 'a> {
+    pub(super) fn of_execution(ctx: Context<'gc>, frames: &'a [Frame<'gc>], level: usize) -> Self {
+        Self {
+            ctx,
+            frames: Frames::Slice(frames),
+            in_callback: true,
+            level,
+        }
+    }
+
+    pub(super) fn of_thread(
+        ctx: Context<'gc>,
+        state: Ref<'a, ThreadState<'gc>>,
+        level: usize,
+    ) -> Self {
+        Self {
+            ctx,
+            frames: Frames::Thread(state),
+            in_callback: false,
+            level,
+        }
+    }
+
+    /// All functions, beginning with the one at the top.
+    fn levels(&self) -> impl Iterator<Item = Level<'gc>> + '_ {
+        let ctx = self.ctx;
+        let frames = self.frames.get();
+        // The name of a function is the one which its caller has used.
+        let called_name = move |caller: Option<&Frame<'gc>>| {
+            let name = |name: &'static str| {
+                Some(Name {
+                    kind: "metamethod",
+                    name: name.as_bytes(),
+                })
+            };
+            match caller {
+                Some(Frame::Close { .. })
+                | Some(Frame::Lua {
+                    expected_return: Some(LuaReturn::Close),
+                    ..
+                }) => name("close"),
+                Some(Frame::Lua {
+                    expected_return: Some(LuaReturn::Meta(_)),
+                    ..
+                }) => {
+                    let position = Position::new(caller)?;
+                    name(match position.operation(position.opcode)? {
+                        Operation::GetTable { .. }
+                        | Operation::GetUpTable { .. }
+                        | Operation::Method { .. } => "index",
+                        Operation::SetTable { .. } | Operation::SetUpTable { .. } => "newindex",
+                        Operation::Concat { .. } => "concat",
+                        Operation::Length { .. } => "len",
+                        Operation::Eq { .. } => "eq",
+                        Operation::Less { .. } => "lt",
+                        Operation::LessEq { .. } => "le",
+                        Operation::Minus { .. } => "unm",
+                        Operation::Add { .. } => "add",
+                        Operation::Sub { .. } => "sub",
+                        Operation::Mul { .. } => "mul",
+                        Operation::Div { .. } => "div",
+                        Operation::IDiv { .. } => "idiv",
+                        Operation::Mod { .. } => "mod",
+                        Operation::Pow { .. } => "pow",
+                        Operation::BitAnd { .. } => "band",
+                        Operation::BitOr { .. } => "bor",
+                        Operation::BitXor { .. } => "bxor",
+                        Operation::ShiftLeft { .. } => "shl",
+                        Operation::ShiftRight { .. } => "shr",
+                        Operation::BitNot { .. } => "bnot",
+                        _ => return None,
+                    })
+                }
+                _ => Position::new(caller)?.called_name(ctx),
+            }
+        };
+        let callback = self.in_callback.then(|| Level::Rust {
+            name: called_name(frames.last()),
+        });
+        let others = (0..frames.len()).rev().filter_map(move |i| {
+            let caller = i.checked_sub(1).map(|j| &frames[j]);
+            match frames[i] {
+                Frame::Lua {
+                    closure,
+                    pc,
+                    is_tail_call,
+                    ..
+                } => Some(Level::Lua {
+                    closure,
+                    pc,
+                    is_tail_call,
+                    // The caller is not running anymore.
+                    name: if is_tail_call {
+                        None
+                    } else {
+                        called_name(caller)
+                    },
+                }),
+                Frame::Sequence { .. } | Frame::Callback { .. } => Some(Level::Rust {
+                    name: called_name(caller),
+                }),
+                Frame::Handler {
+                    in_callback: false, ..
+                } => None,
+                // The Rust function that has raised the error, or `coroutine.yield`. They are only known if
+                // they have been called by a Lua function.
+                Frame::Handler { .. } | Frame::Yielded => {
+                    let name = called_name(caller)?;
+                    Some(Level::Rust { name: Some(name) })
+                }
+                Frame::Start(_)
+                | Frame::Close { .. }
+                | Frame::WaitThread
+                | Frame::Result { .. }
+                | Frame::Error(_) => None,
+            }
+        });
+        callback.into_iter().chain(others).skip(self.level)
+    }
+}
+
+impl<'gc> fmt::Display for Level<'gc> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn write_name(f: &mut fmt::Formatter<'_>, name: Name<'_>) -> fmt::Result {
+            // PUC-Rio Lua finds global functions by their value, and calls them functions.
+            let kind = if name.kind == "global" {
+                "function"
+            } else {
+                name.kind
+            };
+            write!(f, "{kind} '{}'", display_utf8_lossy(name.name))
+        }
+
+        match *self {
+            Level::Lua {
+                closure,
+                pc,
+                is_tail_call,
+                name,
+            } => {
+                let proto = closure.prototype();
+                let chunk = proto.chunk_name.display_lossy();
+                match pc.checked_sub(1).and_then(|op| line_number(&proto, op)) {
+                    Some(line) => write!(f, "{chunk}:{line}: in ")?,
+                    None => write!(f, "{chunk}:?: in ")?,
+                }
+                match (name, proto.reference) {
+                    (Some(name), _) => write_name(f, name)?,
+                    (None, FunctionRef::Chunk) => f.write_str("main chunk")?,
+                    (None, FunctionRef::Named(_, line) | FunctionRef::Expression(line)) => {
+                        write!(f, "function <{chunk}:{line}>")?
+                    }
+                }
+                if is_tail_call {
+                    f.write_str("\n\t(...tail calls...)")?;
+                }
+                Ok(())
+            }
+            Level::Rust { name } => {
+                f.write_str("[C]: in ")?;
+                match name {
+                    Some(name) => write_name(f, name),
+                    None => f.write_str("?"),
+                }
+            }
+        }
+    }
+}
+
+impl<'gc, 'a> fmt::Display for Traceback<'gc, 'a> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        /// The number of functions that are shown at the top and the bottom of a long traceback.
+        const TOP: usize = 10;
+        const BOTTOM: usize = 11;
+
+        f.write_str("stack traceback:")?;
+        let count = self.levels().count();
+        for (i, level) in self.levels().enumerate() {
+            if count > TOP + BOTTOM && i >= TOP && i < count - BOTTOM {
+                if i == TOP {
+                    write!(f, "\n\t...\t(skipping {} levels)", count - TOP - BOTTOM)?;
+                }
+                continue;
+            }
+            write!(f, "\n\t{level}")?;
+        }
+        Ok(())
     }
 }

@@ -21,6 +21,12 @@ The first version of issimo. These are all changes since it was forked from picc
   `NestingLimit`
 - The `Debug` output of a `Closure` does not contain its prototype
 - `table.unpack` is limited to 1000000 values
+- `Lua::load_core` also loads `debug`, which only contains `debug.traceback`
+- `math.random` uses the generator of PUC-Rio Lua (xoshiro256**), so the numbers are different from before.
+  `math.randomseed` returns its seeds, and only accepts integers
+- `ParseErrorKind::LexError` contains a `TokenError`, with the text of the token, and `MetaOperatorError` has the
+  new variant `ChainTooLong`
+- `string.format` does not accept `%F`, like PUC-Rio Lua
 - Errors of Lua code are strings with the position and the name of the variable, as in PUC-Rio Lua, and not a
   `RuntimeError`. This also applies to a `TypeError` in a callback, which now contains the index of the argument
 
@@ -43,6 +49,12 @@ The first version of issimo. These are all changes since it was forked from picc
 - `App`, to run isolated scripts in the same `Lua` instance with their own globals, stdlib, registry, and memory
   limit. Add `Lua::create_app`, `Lua::app`, `Lua::run_apps`, and `Lua::run_apps_async`
 - `Lua::load_print`, `Lua::set_gc_pacing`, `Lua::memory_usage`, and `Lua::reserved_memory`
+- `debug.traceback`, `Execution::traceback`, `Thread::traceback`, and `Traceback`
+- `Lua::load_warn` for `warn`, and `Lua::load_os` for `os.clock`, `os.date`, `os.difftime`, and `os.time`, with the
+  clocks of the firmware
+- `Sequence::message_handler` and `MessageHandler`, which let a sequence handle an error before it is unwound
+- `%u` in `string.format`
+- The official tests of PUC-Rio Lua 5.4.8, and the examples of the README as programs in `examples`
 
 - Variables with the attribute `<close>`, weak tables, and `__gc`, `__close`, `__name`, and `__metatable`
 - Methods of strings, `string.find`, `format`, `gmatch`, `gsub`, `match`, `pack`, `packsize`, `rep`, and `unpack`
@@ -71,8 +83,24 @@ The first version of issimo. These are all changes since it was forked from picc
   bits go into the other direction
 - Hexadecimal integers wrap around, as in PUC-Rio Lua
 - `__index` and `__newindex` chains of tables are followed without allocating memory
+- The message handler of `xpcall` is called before the stack is unwound, so `debug.traceback` shows where the
+  error has happened. `__close` metamethods run after it, as in PUC-Rio Lua
 
 ### Fixed
+
+- In a multiple assignment, the tables and keys of all fields are evaluated before the values, as in PUC-Rio Lua.
+  Before, `a[i], a = 1, 2` could index the new value of `a`
+- `table.sort` and `table.move` don't depend on global variables like `type` anymore
+- `table.concat` raises an error for values that are not strings or numbers, and for a nil value at the end of the
+  range, which was returned as the result
+- Chains of `__index` or `__newindex` tables that are longer than 2000 raise an error, instead of running forever
+- `coroutine.close` returns the error of a coroutine that has failed, and can't close a coroutine that it is
+  already closing
+- `require "debug"` and `require "os"` work, and `package.loaded` contains `package`
+- `assert` adds the position to its default message, errors of functions that are called by Rust code name them
+  like `'table.concat'`, and variables in functions with many constants are named in error messages
+- Syntax errors in tokens show the text that has been read, like `malformed number near '3.4.5'`, which is also
+  an error now instead of two numbers
 
 - Constant variables could be changed by a function inside of another function that uses them
 - Labels that are already defined were not always an error, and `--[=` was always a long comment

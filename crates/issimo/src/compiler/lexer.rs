@@ -219,15 +219,24 @@ impl<S: AsRef<[u8]>> fmt::Display for Token<S> {
     }
 }
 
-fn print_char(c: u8) -> char {
-    char::from_u32(c as u32).unwrap_or(char::REPLACEMENT_CHARACTER)
+/// A character in a message, like PUC-Rio Lua shows it.
+struct PrintChar(u8);
+
+impl fmt::Display for PrintChar {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.is_ascii_graphic() || self.0 == b' ' {
+            write!(f, "{}", char::from(self.0))
+        } else {
+            write!(f, "<\\{}>", self.0)
+        }
+    }
 }
 
 #[derive(Debug, Error)]
 pub enum LexError {
     #[error("unfinished string")]
     UnfinishedShortString,
-    #[error("unexpected symbol near '{}'", print_char(*.0))]
+    #[error("unexpected symbol near '{}'", PrintChar(*.0))]
     UnexpectedCharacter(u8),
     #[error("hexadecimal digit expected")]
     HexDigitExpected,
@@ -247,6 +256,32 @@ pub enum LexError {
     UnfinishedLongString,
     #[error("malformed number")]
     BadNumber,
+}
+
+/// A [`LexError`], and the text of the token that has caused it, like in the messages of PUC-Rio Lua.
+#[derive(Debug, Error)]
+#[error("{error}{near}")]
+pub struct TokenError {
+    pub error: LexError,
+    pub near: Near,
+}
+
+#[derive(Debug)]
+pub enum Near {
+    /// The message already contains it.
+    None,
+    Text(alloc::string::String),
+    End,
+}
+
+impl fmt::Display for Near {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Near::None => Ok(()),
+            Near::Text(text) => write!(f, " near '{text}'"),
+            Near::End => f.write_str(" near <eof>"),
+        }
+    }
 }
 
 pub struct Lexer<'a, S> {
@@ -276,7 +311,8 @@ where
         LineNumber(self.line_number)
     }
 
-    pub fn skip_whitespace(&mut self) -> Result<(), LexError> {
+    pub fn skip_whitespace(&mut self) -> Result<(), TokenError> {
+        let start = self.source;
         let mut do_skip_whitespace = || {
             while let Some(c) = self.peek(0)? {
                 match c {
@@ -327,16 +363,18 @@ where
 
         match do_skip_whitespace() {
             Ok(()) => Ok(()),
-            Err(err) => {
+            Err(error) => {
+                let near = self.near(start, &error);
                 self.reset();
-                Err(err)
+                Err(TokenError { error, near })
             }
         }
     }
 
     /// Reads the next token, or None if the end of the source has been reached.
-    pub fn read_token(&mut self) -> Result<Option<Token<S::String>>, LexError> {
+    pub fn read_token(&mut self) -> Result<Option<Token<S::String>>, TokenError> {
         self.skip_whitespace()?;
+        let start = self.source;
 
         let mut do_read_token = || {
             if let Some(c) = self.peek(0)? {
@@ -493,11 +531,35 @@ where
 
         match do_read_token() {
             Ok(Some(token)) => Ok(Some(token)),
-            res => {
+            Ok(None) => {
                 self.reset();
-                res
+                Ok(None)
+            }
+            Err(error) => {
+                let near = self.near(start, &error);
+                self.reset();
+                Err(TokenError { error, near })
             }
         }
+    }
+
+    /// The text that has been read for the token that has caused an error, which started at `start`. It
+    /// includes the next character, which is usually the one that is not valid.
+    fn near(&self, start: &[u8], error: &LexError) -> Near {
+        let read = start.len() - self.source.len();
+        let end = match error {
+            LexError::UnexpectedCharacter(_) => return Near::None,
+            LexError::UnfinishedShortString | LexError::UnfinishedLongString
+                if self.source.is_empty() =>
+            {
+                return Near::End
+            }
+            // The line break is not a part of the string, and a number contains everything.
+            LexError::UnfinishedShortString | LexError::BadNumber => read,
+            _ => read + self.peek_count.max(1),
+        };
+        let end = end.min(start.len());
+        Near::Text(alloc::string::String::from_utf8_lossy(&start[..end]).into_owned())
     }
 
     // End of stream encountered, clear any input handles and temp buffers
@@ -786,52 +848,42 @@ where
 
         self.string_buffer.clear();
 
+        // Like PUC-Rio Lua, read everything that may belong to a number, so that "3.4.5" or "1print" are an
+        // error.
         let p2 = self.peek(1)?;
         let is_hex = p1 == b'0' && (p2 == Some(b'x') || p2 == Some(b'X'));
-        if is_hex {
-            self.string_buffer.push(p1);
-            self.string_buffer.push(p2.unwrap());
+        let exponent: &[u8] = if is_hex {
+            self.string_buffer.extend_from_slice(&[p1, p2.unwrap()]);
             self.advance(2);
-        }
-
+            b"pP"
+        } else {
+            b"eE"
+        };
         let mut has_radix = false;
+        let mut has_exp = false;
         while let Some(c) = self.peek(0)? {
-            if c == b'.' && !has_radix {
-                self.string_buffer.push(b'.');
-                has_radix = true;
+            if exponent.contains(&c) {
+                has_exp = true;
+                self.string_buffer.push(c);
                 self.advance(1);
-            } else if (!is_hex && is_digit(c)) || (is_hex && is_hex_digit(c)) {
+                if let Some(sign @ (b'+' | b'-')) = self.peek(0)? {
+                    self.string_buffer.push(sign);
+                    self.advance(1);
+                }
+            } else if is_hex_digit(c) || c == b'.' {
+                has_radix |= c == b'.';
                 self.string_buffer.push(c);
                 self.advance(1);
             } else {
                 break;
             }
         }
-
-        let mut has_exp = false;
-        if let Some(exp_begin) = self.peek(0)? {
-            if (is_hex && (exp_begin == b'p' || exp_begin == b'P'))
-                || (!is_hex && (exp_begin == b'e' || exp_begin == b'E'))
-            {
-                self.string_buffer.push(exp_begin);
-                has_exp = true;
+        // A letter right after the number is an error.
+        if let Some(c) = self.peek(0)? {
+            if is_alpha(c) {
+                self.string_buffer.push(c);
                 self.advance(1);
-
-                if let Some(sign) = self.peek(0)? {
-                    if sign == b'+' || sign == b'-' {
-                        self.string_buffer.push(sign);
-                        self.advance(1);
-                    }
-                }
-
-                while let Some(c) = self.peek(0)? {
-                    if is_digit(c) {
-                        self.string_buffer.push(c);
-                        self.advance(1);
-                    } else {
-                        break;
-                    }
-                }
+                return Err(LexError::BadNumber);
             }
         }
 

@@ -1,4 +1,7 @@
-use core::hash::{Hash, Hasher};
+use core::{
+    hash::{Hash, Hasher},
+    mem,
+};
 
 use allocator_api2::vec;
 use issimo_gc::{
@@ -11,12 +14,12 @@ use thiserror::Error;
 use crate::{
     thread::BadThreadMode,
     types::{FunctionRef, LineNumber},
-    CallbackReturn, Context, Error, FromMultiValue, Fuel, Function, IntoMultiValue, SequencePoll,
-    Stack, String, Thread, ThreadMode, Value, Variadic,
+    CallbackReturn, Context, Error, FromMultiValue, Fuel, Function, IntoMultiValue, MessageHandler,
+    SequencePoll, Stack, String, Thread, ThreadMode, Value, Variadic,
 };
 
 use super::{
-    debug::{add_position, callback_error, line_number, vm_error},
+    debug::{add_position, callback_error, line_number, vm_error, Traceback},
     thread::{CallbackResult, Frame, LuaFrame, ThreadState},
     vm::run_vm,
 };
@@ -375,6 +378,7 @@ impl<'gc> Executor<'gc> {
                         }) => {
                             fuel.consume(Self::FUEL_PER_SEQ_STEP);
 
+                            let is_unwinding = pending_error.is_some();
                             let exec = Execution {
                                 executor: self,
                                 fuel,
@@ -474,9 +478,18 @@ impl<'gc> Executor<'gc> {
                                     );
                                 }
                                 Err(error) => {
-                                    let error = callback_error(ctx, top_state.frames.last(), error);
+                                    let error =
+                                        callback_error(ctx, top_state.frames.last(), None, error);
                                     top_state.stack.truncate(bottom);
                                     top_state.frames.push(Frame::Error(error));
+                                    top_state.is_callback_error = true;
+                                    // The message handler has already been called for an error that this
+                                    // sequence only passes on.
+                                    top_state.is_error_handled = is_unwinding
+                                        && matches!(
+                                            sequence.message_handler(),
+                                            MessageHandler::Propagate
+                                        );
                                 }
                             }
                         }
@@ -518,34 +531,11 @@ impl<'gc> Executor<'gc> {
                             }
                         }
                         Some(Frame::Error(err)) => {
-                            match top_state
-                                .frames
-                                .pop()
-                                .expect("normal thread must have frame above error")
-                            {
-                                frame @ Frame::Lua { .. } => {
-                                    top_state.unwind_lua_frame(ctx, frame, err);
-                                }
-                                Frame::Sequence {
-                                    bottom,
-                                    sequence,
-                                    pending_error,
-                                } => {
-                                    assert!(pending_error.is_none());
-                                    if err.is_out_of_memory() {
-                                        // This sequence may handle the error and continue. Everything
-                                        // used by the failed function has just been released, so now is
-                                        // the best time to collect garbage.
-                                        ctx.metrics().out_of_memory();
-                                        fuel.interrupt();
-                                    }
-                                    top_state.frames.push(Frame::Sequence {
-                                        bottom,
-                                        sequence,
-                                        pending_error: Some(err),
-                                    });
-                                }
-                                _ => panic!("tried to wind through improper frame"),
+                            let in_callback = mem::take(&mut top_state.is_callback_error);
+                            if let Some(handler) = top_state.take_message_handler(&err) {
+                                top_state.call_message_handler(ctx, handler, err, in_callback);
+                            } else {
+                                top_state.unwind_frame(ctx, fuel, err);
                             }
                         }
                         _ => panic!("tried to step invalid frame type"),
@@ -614,9 +604,15 @@ impl<'gc> Executor<'gc> {
                                 do_resume(ctx, &mut state.thread_stack, top_state, thread, bottom);
                             }
                             Err(err) => {
-                                let err = callback_error(ctx, top_state.frames.last(), err);
+                                let err = callback_error(
+                                    ctx,
+                                    top_state.frames.last(),
+                                    Some(callback),
+                                    err,
+                                );
                                 top_state.stack.truncate(bottom);
-                                top_state.frames.push(Frame::Error(err))
+                                top_state.frames.push(Frame::Error(err));
+                                top_state.is_callback_error = true;
                             }
                         }
                     }
@@ -788,6 +784,15 @@ impl<'gc, 'a> Execution<'gc, 'a> {
             // line numbers if they have been stripped from precompiled bytecode.
             current_line: line_number(&proto, *pc - 1).unwrap_or(LineNumber(0)),
         })
+    }
+
+    /// The functions that are running in the current thread, like `debug.traceback` shows them.
+    ///
+    /// Level 0 is this callback, level 1 the function that has called it, and so on. The levels below the
+    /// given one are not shown. In a message handler of `xpcall`, this includes the function that has raised
+    /// the error.
+    pub fn traceback(&self, ctx: Context<'gc>, level: usize) -> Traceback<'gc, '_> {
+        Traceback::of_execution(ctx, self.upper_frames, level)
     }
 
     /// Add the position in the source code to an error message, like `error` does. Other values are not

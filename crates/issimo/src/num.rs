@@ -267,44 +267,41 @@ pub(crate) fn write_general(
     }
 }
 
-/// A small and fast pseudorandom number generator (xoshiro128++). Not cryptographically secure.
+/// The pseudorandom number generator of PUC-Rio Lua 5.4 (xoshiro256**), which gives the same numbers for
+/// the same seed. Not cryptographically secure.
 #[derive(Debug, Clone)]
-pub struct Rng([u32; 4]);
+pub struct Rng([u64; 4]);
 
 impl Rng {
-    /// Create a generator for which the whole sequence is determined by these two values.
+    /// Create a generator for which the whole sequence is determined by these two values, like
+    /// `math.randomseed(a, b)`.
     pub fn from_seed(a: u32, b: u32) -> Self {
-        // Initialize the state with splitmix64, as recommended by the authors of xoshiro.
-        let mut state = (b as u64) << 32 | a as u64;
-        let mut next = || {
-            state = state.wrapping_add(0x9e3779b97f4a7c15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-            z ^ (z >> 31)
-        };
-        let (x, y) = (next(), next());
-        // The state can't be all zeros, as splitmix64 is a bijection on a counter: only one of the
-        // two values can be zero.
-        Self([x as u32, (x >> 32) as u32, y as u32, (y >> 32) as u32])
+        // The second value avoids a state of only zeros.
+        let mut rng = Self([a.into(), 0xff, b.into(), 0]);
+        // Spread the seed over the whole state.
+        for _ in 0..16 {
+            rng.next_u64();
+        }
+        rng
     }
 
-    pub fn next_u32(&mut self) -> u32 {
-        let s = &mut self.0;
-        let result = s[0].wrapping_add(s[3]).rotate_left(7).wrapping_add(s[0]);
-        let t = s[1] << 9;
-        s[2] ^= s[0];
-        s[3] ^= s[1];
-        s[1] ^= s[2];
-        s[0] ^= s[3];
-        s[2] ^= t;
-        s[3] = s[3].rotate_left(11);
+    pub fn next_u64(&mut self) -> u64 {
+        let [s0, s1, s2, s3] = self.0;
+        let s2 = s2 ^ s0;
+        let s3 = s3 ^ s1;
+        let result = s1.wrapping_mul(5).rotate_left(7).wrapping_mul(9);
+        self.0 = [s0 ^ s3, s1 ^ s2, s2 ^ (s1 << 17), s3.rotate_left(45)];
         result
     }
 
-    /// Returns a uniformly distributed number in `[0, 1)`.
+    /// The lower half of the next value, which is the result of `math.random(0)`.
+    pub fn next_u32(&mut self) -> u32 {
+        self.next_u64() as u32
+    }
+
+    /// Returns a uniformly distributed number in `[0, 1)`, from the higher bits of the next value.
     pub fn next_number(&mut self) -> Number {
-        (self.next_u32() >> 8) as Number * (1.0 / (1 << 24) as Number)
+        number_of(self.next_u64())
     }
 
     /// Returns a uniformly distributed integer in `low..=high`.
@@ -313,20 +310,37 @@ impl Rng {
     ///
     /// Panics if `low > high`.
     pub fn next_in_range(&mut self, low: Integer, high: Integer) -> Integer {
+        let value = self.next_u64();
+        self.project(value, low, high)
+    }
+
+    /// Turn a value into an integer in `low..=high`, taking more values if it is not in this range.
+    pub(crate) fn project(&mut self, value: u64, low: Integer, high: Integer) -> Integer {
         assert!(low <= high);
         let range = high.wrapping_sub(low) as Unsigned;
-        // Reject values which are out of range after reducing them to the smallest possible number
-        // of bits, which takes less than two attempts on average.
-        let mask = Unsigned::MAX
-            .checked_shr(range.leading_zeros())
-            .unwrap_or(0);
-        loop {
-            let v = self.next_u32() & mask;
-            if v <= range {
-                return low.wrapping_add(v as Integer);
+        let mut v = value as Unsigned;
+        if range & range.wrapping_add(1) != 0 {
+            // Reject values which are out of range after reducing them to the smallest possible number
+            // of bits, which takes less than two attempts on average.
+            let mask = Unsigned::MAX >> range.leading_zeros();
+            loop {
+                v &= mask;
+                if v <= range {
+                    break;
+                }
+                v = self.next_u32();
             }
+        } else {
+            v &= range;
         }
+        low.wrapping_add(v as Integer)
     }
+}
+
+/// The higher bits of a random value as a number in `[0, 1)`.
+fn number_of(value: u64) -> Number {
+    const DIGITS: u32 = Number::MANTISSA_DIGITS;
+    (value >> (64 - DIGITS)) as Number * (0.5 / (1u64 << (DIGITS - 1)) as Number)
 }
 
 #[cfg(test)]

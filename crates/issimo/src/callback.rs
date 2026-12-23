@@ -315,6 +315,31 @@ pub trait Sequence<'gc>: Collect {
     ) -> Result<SequencePoll<'gc>, Error<'gc>> {
         Err(error)
     }
+
+    /// What to do with an error that is raised above this sequence, before anything is unwound.
+    ///
+    /// The executor asks the closest sequence below the error in the same thread. A sequence that returns
+    /// [`MessageHandler::Propagate`] does not handle errors, and the next one below it is asked. The
+    /// default is [`MessageHandler::None`], which is always correct but makes `debug.traceback` in the
+    /// handler of an `xpcall` below this sequence miss the frames above it. Memory errors are never given
+    /// to a handler.
+    fn message_handler(self: Pin<&mut Self>) -> MessageHandler<'gc> {
+        MessageHandler::None
+    }
+}
+
+/// The result of [`Sequence::message_handler`].
+#[derive(Copy, Clone)]
+pub enum MessageHandler<'gc> {
+    /// The error is unwound to this sequence without calling any function, so that [`Sequence::error`]
+    /// can handle it.
+    None,
+    /// This sequence does not handle errors, ask the next one below it.
+    Propagate,
+    /// Call this function with the error, like the message handler of `xpcall`. It runs on top of the
+    /// frame that has raised the error, and its first return value replaces the error. If it raises an
+    /// error itself, that one is unwound without calling a handler again.
+    Call(Function<'gc>),
 }
 
 /// A `Box` containing a value that implements [`Sequence`].
@@ -368,5 +393,9 @@ impl<'gc> BoxSequence<'gc> {
         stack: Stack<'gc, '_>,
     ) -> Result<SequencePoll<'gc>, Error<'gc>> {
         self.0.as_mut().error(ctx, exec, error, stack)
+    }
+
+    pub fn message_handler(&mut self) -> MessageHandler<'gc> {
+        self.0.as_mut().message_handler()
     }
 }
